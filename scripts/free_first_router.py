@@ -225,6 +225,7 @@ def _request(
     prompt: str,
     timeout: float | None = None,
     max_tokens: int | None = None,
+    *, wall_limit: float | None = None,
 ) -> tuple[str, int | None, float]:
     """Run one free-provider call through the OpenCode CLI (Agent tool).
 
@@ -263,7 +264,7 @@ def _request(
                 cmd,
                 capture_output=True,
                 text=True,
-                timeout=max(240.0, request_timeout + 60.0),
+                timeout=wall_limit if wall_limit is not None else max(240.0, request_timeout + 60.0),
                 env=env,
             )
         except FileNotFoundError:

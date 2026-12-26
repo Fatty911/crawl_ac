@@ -8,12 +8,12 @@ from __future__ import annotations
 import json
 import subprocess
 import textwrap
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-APP_JS = ROOT / "docs" / "app.js"
 
 SAMPLE_ITEMS = [
     {"identity_key": "kfr35gw/a1", "brand": "华凌", "model": "KFR-35GW/A1",
@@ -43,85 +43,107 @@ SAMPLE_ITEMS = [
 ]
 
 
-def run_app_js(sort_levels: list[dict], numeric_ranges: dict | None = None):
-    """Load app.js in a node vm with mocked DOM/fetch; returns sorted order
-    and filtered identity lists."""
-    app_js_path = str(APP_JS).replace("\\", "\\\\")
-    sort_json = json.dumps(sort_levels)
-    ranges_json = json.dumps(numeric_ranges or {})
-    node_code = textwrap.dedent(f"""
+
+def sample_items():
+    items = deepcopy(SAMPLE_ITEMS)
+    for row in items:
+        row["hardware_evidence"] = {
+            key: {"model": row["model"], "value": row[key],
+                  "url": "https://example.org/teardown", "checked_at": "2026-11-30"}
+            for key in ("throttle_type", "coil_rows") if row[key] != "未知"
+        }
+    return items
+
+
+def run_ui(script, items=None, config=None):
+    """Exercise the real startup, controls and event handlers without network access."""
+    node_code = textwrap.dedent(r"""
         const fs = require("fs");
         const vm = require("vm");
-
-        class Element {{
-          constructor(id) {{
-            this.id = id; this._textContent = ""; this.children = [];
-            this.value = ""; this.dataset = {{}}; this.className = "";
-            this.tagName = "DIV"; this._innerHTML = ""; this.style = {{}};
-            this._listeners = {{}};
-          }}
-          set textContent(v) {{ this._textContent = String(v); }}
-          get textContent() {{ return this._textContent; }}
-          set innerHTML(v) {{ this._innerHTML = String(v); }}
-          get innerHTML() {{ return this._innerHTML; }}
-          appendChild(c) {{ this.children.push(c); return c; }}
-          addEventListener(ev, fn) {{ this._listeners[ev] = fn; }}
-          querySelectorAll() {{ return []; }}
-          querySelector() {{ return null; }}
-        }}
-
-        const elements = {{}};
-        const ids = ["filter-bar","numeric-ranges","sort-levels","table-head",
-                     "table-body","add-sort-level","result-count"];
-        ids.forEach(id => elements[id] = new Element(id));
-
-        const document = {{
+        const request = JSON.parse(fs.readFileSync(0, "utf8"));
+        class Element {
+          constructor(tagName) {
+            this.tagName = tagName;
+            this.children = [];
+            this.value = "";
+            this.dataset = {};
+            this.className = "";
+            this.style = {};
+            this.listeners = {};
+            this.textContent = "";
+          }
+          append(...children) { this.children.push(...children); }
+          replaceChildren(...children) { this.children = children; }
+          setAttribute(key, value) { this[key] = value; }
+          addEventListener(event, fn) { this.listeners[event] = fn; }
+          emit(event) { (this.listeners[event] || this["on"+event])({target:this}); }
+          click() { if (!this.disabled) this.emit("click"); }
+          input(value) { this.value=value; this.emit("input"); }
+          showModal() { this.open = true; }
+          scrollIntoView() {}
+        }
+        const elements = {};
+        const markup = fs.readFileSync("docs/index.html", "utf8");
+        for (const [,tag,id] of markup.matchAll(/<([a-z]+)[^>]* id="([^"]+)"/g)) {
+          elements[id] = new Element(tag);
+        }
+        const document = {
           getElementById: (id) => elements[id] || null,
-          createElement: (tag) => new Element(""),
-        }};
-
-        const data = {json.dumps(SAMPLE_ITEMS, ensure_ascii=False)};
-        const fetch = () => Promise.resolve({{
-          ok: true,
-          json: () => Promise.resolve({{ items: data }}),
-        }});
-
-        const ctx = {{ document, fetch, console, setTimeout, clearTimeout,
-                      Promise, Date, Math, JSON, String, Number, Array, Object,
-                      Set, parseFloat, isFinite, RegExp }};
+          createElement: (tag) => new Element(tag),
+          querySelector: () => null
+        };
+        const files = {
+          "data/latest.json": { items: request.items },
+          "data/filter_conditions.json": request.config || JSON.parse(fs.readFileSync("config/filter_conditions.json"))
+        };
+        const fetch = async url => ({ok: !!files[url], json: async () => files[url]});
+        const ctx = {document, fetch, console, URL, data: request.items};
         vm.createContext(ctx);
-        vm.runInContext(fs.readFileSync("{app_js_path}", "utf8"), ctx);
-
-        setTimeout(() => {{
-          // 顶层 let 变量不挂 ctx 属性，须在脚本作用域内赋值
-          vm.runInContext('sortLevels = {sort_json}; numericRanges = {ranges_json};', ctx);
-          const sorted = [...data].sort((a, b) => ctx.compareRows(a, b))
-                                  .map(i => i.identity_key);
-          const bar = elements["filter-bar"];
-          const chips = (bar.children || []).map((g) => {{
-            const opts = (g.children || [])[1];
-            return {{
-              group: g.children && g.children[0] ? g.children[0]._textContent : "",
-              values: (opts && opts.children || []).map((c) => ({{
-                value: c._textContent,
-                active: (c.className || "").includes("active"),
-              }})),
-            }};
-          }});
-          const out = {{
-            sorted,
-            filtered: ctx.applyFilters().map(i => i.identity_key),
-            chips,
-          }};
-          console.log("RESULT:" + JSON.stringify(out));
-        }}, 80);
+        vm.runInContext(fs.readFileSync("docs/app.js", "utf8"), ctx);
+        setImmediate(() => {
+          if (elements.error.textContent) throw new Error(elements.error.textContent);
+          const helpers = `
+            function listChips() {
+              return ["filter-bar","common-bar"].flatMap(id => $(id).children).map(group => ({
+                group: group.children[0].textContent,
+                values: group.children[1].children.map(chip => ({
+                  value: chip.textContent, active: chip.className.includes("active")
+                }))
+              }));
+            }
+            function chip(key, value) {
+              return ["filter-bar","common-bar"].flatMap(id => $(id).children)
+                .flatMap(g => g.children[1].children)
+                .find(c => c.dataset.key === key && c.dataset.value === value);
+            }
+            function rangeInput(id) {
+              return $("numeric-ranges").children.flatMap(g => g.children[1].children).find(c => c.id === id);
+            }
+            function ids() { return results.map(r => r.identity_key); }
+            function count() { return $("result-count").dataset.matched; }
+          `;
+          const out = vm.runInContext(helpers + "(() => {" + request.script + "})()", ctx);
+          process.stdout.write(JSON.stringify(out));
+        });
     """)
-    proc = subprocess.run(["node", "-e", node_code], capture_output=True, text=True, timeout=60)
-    assert proc.returncode == 0, f"node failed: {proc.stderr[:800]}"
-    for line in proc.stdout.splitlines():
-        if line.startswith("RESULT:"):
-            return json.loads(line[len("RESULT:"):])
-    raise AssertionError(f"no RESULT in node output: {proc.stdout[:500]}")
+    payload = {"items": sample_items() if items is None else items, "script": script, "config": config}
+    proc = subprocess.run(["node", "-e", node_code], cwd=ROOT, input=json.dumps(payload),
+                          capture_output=True, encoding="utf-8", timeout=30)
+    assert proc.returncode == 0, proc.stderr[:1600]
+    return json.loads(proc.stdout)
+
+
+def run_app_js(sort_levels: list[dict], numeric_ranges: dict | None = None):
+    ranges = "" if numeric_ranges is None else f"numericRanges = {json.dumps(numeric_ranges)};"
+    return run_ui(f"""
+        sortLevels = {json.dumps(sort_levels)};
+        {ranges}
+        return {{
+          sorted: [...data].sort(compareRows).map(r => r.identity_key),
+          filtered: applyFilters().map(r => r.identity_key),
+          chips: listChips()
+        }};
+    """)
 
 
 class TestMultiLevelSort:
@@ -132,8 +154,6 @@ class TestMultiLevelSort:
             {"key": "price", "dir": "asc"},
         ])
         assert out["sorted"] == ["kfr35gw/a1", "kfr35gw/a2", "kfr35gw/a3", "kfr35gw/a4"]
-        # a1/a2 apf 相同(5.3) → 价格升序 → a1(1499) 在 a2(1299) 后？不对：价格升序 a2 在前
-        # 修正预期：apf 降序（a1,a2 同 5.3 在前）→ 价格升序 → a2(1299) < a1(1499)
         # 但隐式多源优先：a1 是 2 源 → a1 在 a2 前（除非第一级是 source_count）
         assert out["sorted"][0] == "kfr35gw/a1"  # 多源隐式优先
 
@@ -206,18 +226,18 @@ class TestNumericRangeFilter:
 
 class TestFilterChips:
     def test_hp_chips_numeric_order(self):
-        """匹数栏按数值排序：1匹 < 大1匹 < 2匹 < 3匹。"""
+        """匹数按数值排序，APF 未知的 3匹机型不产生选项。"""
         out = run_app_js([{"key": "apf", "dir": "desc"}])
         hp_group = next(g for g in out["chips"] if g["group"] == "匹数")
         values = [c["value"] for c in hp_group["values"]]
-        assert values == ["1匹", "大1匹", "2匹", "3匹"], f"实际: {values}"
+        assert values == ["1匹", "大1匹", "2匹"], f"实际: {values}"
 
     def test_energy_grade_chips_order(self):
-        """能效等级：新一级最前，其余按数值。"""
+        """能效等级：新一级最前，其余按数值。仅展示合格机型选项。"""
         out = run_app_js([{"key": "apf", "dir": "desc"}])
         eg_group = next(g for g in out["chips"] if g["group"] == "能效等级")
         values = [c["value"] for c in eg_group["values"]]
-        assert values == ["新一级", "1级", "2级", "3级"], f"实际: {values}"
+        assert values == ["新一级", "1级", "2级"], f"实际: {values}"
 
     def test_selected_chip_has_active_class(self):
         """默认选中 throttle_type=电子膨胀阀 → 对应 chip 有 active。"""
@@ -232,3 +252,248 @@ class TestFilterChips:
         out = run_app_js([{"key": "apf", "dir": "desc"}])
         coil_group = next(g for g in out["chips"] if g["group"] == "铜管排数")
         assert all(c["active"] is False for c in coil_group["values"])
+
+
+def test_empty_ranges_and_clicking_last_chip_do_not_exclude_unknowns():
+    items = sample_items()
+    items[0].pop("price")
+    items[1].pop("air_flow")
+    assert run_ui("""
+      const counts = [count()];
+      chip("throttle_type", "电子膨胀阀").click();
+      counts.push(count());
+      rangeInput("price-max").input("1500");
+      counts.push(count());
+      rangeInput("price-max").input("");
+      counts.push(count());
+      filters.hp = new Set();
+      numericRanges = {price:{min:""}, air_flow:{}};
+      counts.push(applyFilters().length);
+      return counts;
+    """, items) == [2, 3, 2, 3, 3]
+
+
+def test_default_preference_requires_verified_model_url_and_value():
+    items = sample_items()[:3]
+    items[0]["hardware_evidence"]["throttle_type"]["model"] += "A"
+    items[1]["hardware_evidence"]["throttle_type"]["url"] = "javascript:alert(1)"
+    items[2]["hardware_evidence"]["throttle_type"]["value"] = "电子膨胀阀"
+    out = run_ui("""
+      return [count(), rows.map(r=>r.throttle_type), rows.map(r=>r.proof),
+              csvFor(rows).includes("javascript:")];
+    """, items)
+    assert out == [3, ["未知"] * 3, ["一项已核验"] * 3, False]
+
+
+def test_hard_gates_survive_config_and_ui_resets():
+    config = json.loads((ROOT / "config/filter_conditions.json").read_text(encoding="utf-8"))
+    config["required_conditions"] = []
+    config["apf_thresholds"]["壁挂式"]["minimum"] = 0
+    config["apf_thresholds"]["立柜式"]["minimum"] = 0
+    items = [dict(sample_items()[0], identity_key=str(i), **extra) for i, extra in enumerate([
+        {"ac_type": "立柜式", "apf": 4.2}, {"ac_type": "立柜式", "apf": 4.5},
+        {"hp": "3匹", "apf": 4.99}, {"inverter": False}, {"inverter": "true"},
+        {"ac_type": "移动空调"}, {"apf": "5.2?"},
+        {"conflicts": {"apf": [4.9, 5.3]}}, {"ac_type": "立柜式", "apf": 4.19},
+        {"apf": 5}, {"apf": 5.3}, {"apf": None}, {"conflicts": {"brand": ["A", "B"]}},
+    ])]
+    out = run_ui("""
+      $("clear-all").click();
+      const all = ids();
+      chip("efficiency","优选 APF").click();
+      const preferred = ids();
+      $("reset-all").click();
+      return [all,preferred,ids()];
+    """, items, config)
+    assert out == [["0", "1", "9", "10"], ["1", "10"], ["0", "1", "9", "10"]]
+
+
+def test_scoped_resets_search_and_selected_tags():
+    out = run_ui("""
+      const counts = [count()];
+      chip("hp","1匹").click();
+      chip("hp","2匹").click();
+      chip("sources","JD").click();
+      counts.push(count());
+      $("clear-preferences").click();
+      counts.push(count());
+      $("global-search").input("华凌 kFr-35GW/a3");
+      counts.push(count());
+      $("restore-common").click();
+      counts.push(count());
+      $("restore-preferences").click();
+      counts.push(count());
+      $("active-filters").children[0].click();
+      counts.push(count());
+      $("clear-common").click();
+      counts.push(count());
+      $("clear-all").click();
+      counts.push(count());
+      return counts;
+    """)
+    assert out == [2, 1, 1, 0, 1, 0, 2, 2, 3]
+
+
+def test_conflicts_unknown_and_evidence_details():
+    items = sample_items()
+    items[0].update({
+        "conflicts": {"coil_rows": ["双排", "单排"]},
+        "source_urls": ["javascript:bad", "https://example.org/sku"],
+        "field_evidence": {
+            "coil_rows": [{"model": items[0]["model"], "value": "单排", "url": "https://example.org/other"}],
+            "price": [{"raw": "<img src=x>", "source": "JD", "url": "javascript:alert(1)"}]
+        }
+    })
+    out = run_ui("""
+      chip("review","有差异待核").click();
+      chip("proof","一项已核验").click();
+      $("table-body").children[0].children[0].children[0].click();
+      function flatten(el){return [el, ...el.children.flatMap(flatten)]}
+      const content = flatten($("evidence-body"));
+      return [count(), results[0].coil_rows, $("evidence-dialog").open,
+              content.filter(c=>c.href).map(c=>c.href),
+              content.some(c => c.textContent.includes("<img src=x>"))];
+    """, items)
+    assert out[:3] == [1, "未知", True]
+    assert "https://example.org/other" in out[3] and "https://example.org/sku" in out[3]
+    assert all(url.startswith("https://") for url in out[3])
+    assert out[4]
+
+
+@pytest.mark.parametrize("direction", ["asc", "desc"])
+def test_missing_values_sort_last_within_source_group(direction):
+    items = sample_items()
+    items[1].update({"coil_rows": "未知", "price": None})
+    out = run_ui("""
+      $("clear-all").click();
+      return ["price", "coil_rows"].map(key=>{
+        sortLevels = [{key,dir:"%s"}];
+        renderTable();
+        return ids().at(-1);
+      });
+    """ % direction, items)
+    assert out == ["kfr35gw/a2"] * 2
+
+
+def test_qualified_measurements_not_concatenated():
+    out = run_ui("""
+      return [levelValue({outdoor_noise:"38~52dB(A)"},"outdoor_noise"),
+              levelValue({cooling_capacity:"3.5 kW"},"cooling_capacity"),
+              levelValue({air_flow:"700m3/h"},"air_flow"),
+              levelValue({price:"1000至3000"},"price")];
+    """)
+    assert out == [52, 3500, 700, None]
+
+
+def test_csv_full_selection_and_current_sort_cross_pages():
+    import csv
+    import io
+    items = [dict(sample_items()[0], identity_key=f"model-{i}", price=i+1,
+                  brand=' =1+1,"测试"') for i in range(56)]
+    out = run_ui("""
+      $("table-head").children.find(t => t.dataset.key==="price").click();
+      $("table-head").children.find(t => t.dataset.key==="price").click();
+      rangeInput("price-min").input("3");
+      const firstPage = $("table-body").children.length;
+      $("next-page").click();
+      return [firstPage, $("table-body").children.length, csvFor(rows), csvFor(results)];
+    """, items)
+    assert out[:2] == [50, 4]
+    assert out[2].startswith("\ufeff")
+    all_rows, selected = [list(csv.DictReader(io.StringIO(raw.lstrip("\ufeff")))) for raw in out[2:]]
+    assert len(all_rows) == 56
+    assert [r["型号标识"] for r in selected] == [f"model-{i}" for i in range(55, 1, -1)]
+    assert selected[0]["品牌"] == "'" + items[0]["brand"].strip()
+    assert selected[0]["铜管证据"] == "https://example.org/teardown"
+
+
+def test_actual_configuration_controls_defaults_and_dynamic_columns():
+    config = json.loads((ROOT / "config/filter_conditions.json").read_text(encoding="utf-8"))
+    config["default_conditions"][0]["value"] = "毛细管"
+    items = sample_items()
+    items[2]["indoor_size"] = "800×300×200mm"
+    assert run_ui("""
+      const keys = () => $("table-head").children.map(c => c.dataset.key);
+      const initial = keys();
+      $("all-columns").click();
+      const all = keys();
+      $("default-columns").click();
+      return [ids(), initial.includes("indoor_size"), all.includes("indoor_size"),
+              keys().includes("indoor_size")];
+    """, items=items, config=config) == [["kfr35gw/a3"], False, True, False]
+
+
+def test_promoted_columns_are_temporary_and_empty_columns_use_all_pages():
+    items = [dict(sample_items()[0], identity_key=str(i), coil_rows="未知",
+                  throttle_type="未知") for i in range(53)]
+    items[-1]["outdoor_noise"] = "49dB"
+    items[-1]["area"] = "16-24m2"
+    out = run_ui("""
+      const keys = () => $("table-head").children.map(c => c.dataset.key);
+      const box = key => $("column-options").children.map(c=>c.children[0]).find(c=>c.value===key);
+      $("all-columns").click();
+      const all = keys();
+      for(const k of ["area","price"]){const control=box(k);control.checked=false;control.emit("change");}
+      rangeInput("area-exact").input("20");
+      rangeInput("price-max").input("1800");
+      const filtered = keys();
+      $("clear-common").click();
+      return [all,filtered,keys()];
+    """, items)
+    assert "outdoor_noise" in out[0] and "indoor_size" not in out[0]
+    assert out[1][:6] == ["title", "brand", "ac_type", "hp", "area", "price"]
+    assert "price" not in out[2] and "area" not in out[2]
+    assert all({"coil_rows", "throttle_type"}.issubset(keys) for keys in out)
+
+
+def test_area_and_launch_year_only_match_explicit_bounds():
+    items = [dict(sample_items()[0], identity_key=str(i), area=area, launch_date=date)
+             for i, (area, date) in enumerate([
+                 ("15-20m2", "2024"), ("20～30㎡", "2025-03"), ("18至24平方米", "2025-13"),
+                 ("20", "2024"), ("约20㎡", "2024"), ("21-30平米", "2024"), (None, None)
+             ])]
+    assert run_ui("""
+      rangeInput("area-exact").input("20");
+      const suitable=ids();
+      rangeInput("launch_year-min").input("2024");
+      rangeInput("launch_year-max").input("2025");
+      const both=ids();
+      rangeInput("launch_year-max").input("2024");
+      return [suitable,both,ids(),$("table-head").children[5].dataset.key];
+    """,items) == [["0","1","2"],["0","1"],["0"],"area"]
+
+
+def test_official_requires_field_reading_and_matching_domain():
+    items = [dict(sample_items()[0], identity_key=str(i), atomic_source_names=["Gree"],
+                  field_evidence={"apf":[{"source":source, "url":url, "value":value}]})
+             for i, (source, url, value) in enumerate([
+                 ("Gree", "https://www.gree.com.cn/ac", 5.3),
+                 ("Leader", "https://leader.com.cn/ac", 5.3),
+                 ("MideaMall", "https://mall.midea.cn/ac", 5.3),
+                 ("Gree", "https://gree.com.cn.example.org/ac", 5.3),
+                 ("Gree", "https://leader.com.cn/ac", 5.3),
+                 ("Leader", "https://fakeleader.com.cn/ac", 5.3),
+                 ("MideaMall", "https://mall.midea.cn/ac", None),
+                 ("PConline", "https://gree.com.cn/ac", 5.3)
+             ])]
+    assert run_ui("""
+      chip("official", "含官网核验").click();
+      const selected=ids();
+      chip("official", "无官网核验").click();
+      return [selected,ids(),$("table-head").children[5].dataset.key];
+    """, items) == [["0","1","2"],["3","4","5","6","7"],"official"]
+
+
+def test_csv_and_dynamic_columns_keep_swing_and_extended_parameters():
+    import csv
+    import io
+    item = dict(sample_items()[0], swing_mode="上下左右", color="白色", indoor_weight=10.5,
+                cool_heat_type="冷暖型", conflicts={"swing_mode": ["上下", "上下左右"]})
+    keys, data = run_ui("""
+      $("all-columns").click();
+      return [$("table-head").children.map(c => c.dataset.key), csvFor(rows)];
+    """, [item])
+    assert {"swing_mode", "color", "cool_heat_type", "indoor_weight"} <= set(keys)
+    record = next(csv.DictReader(io.StringIO(data.lstrip("\ufeff"))))
+    assert record["扫风方式"] == "上下左右" and record["机身颜色"] == "白色"
+    assert record["内机重量（kg）"] == "10.5" and "swing_mode" in record["待核字段"]

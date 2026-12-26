@@ -34,9 +34,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@main
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@main
         with:
           python-version: "3.11"
 
@@ -51,13 +51,13 @@ jobs:
         run: |
           python scripts/pages_verify.py \
             --output verify_report.json \
-            --expected-count 0 || true
+            --url https://ac.jiucai.eu.org --url https://ac2.jiucai.eu.org --url https://crawl-ac.pages.dev --url https://ac3.jiucai.eu.org || true
           echo "verify_ok=$(python -c "import json; print(str(json.load(open('verify_report.json'))['ok']).lower())" 2>/dev/null || echo false)" >> "$GITHUB_OUTPUT"
           echo "report saved"
 
       - name: Upload verify report
         if: steps.verify.outputs.verify_ok == 'false'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@main
         with:
           name: pages-verify-report-${{ github.run_id }}
           path: verify_report.json

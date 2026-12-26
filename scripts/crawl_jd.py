@@ -17,7 +17,7 @@ import argparse
 import json
 import os
 import re
-import sys
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlparse
@@ -33,14 +33,13 @@ try:
     from scripts.crawl_runtime import (
         Budget,
         Progress,
-        append_jsonl,
         human_delay,
         item_key,
         merge_new_items,
-        read_jsonl,
         rewrite_jsonl,
     )
     from scripts.node_rotator import make_rotator
+    from scripts.crawl_gap import DetailFailure, enrich_catalogue, gap_only, load_catalogue
 except ModuleNotFoundError:
     from crawler_utils import (
         clean_text,
@@ -52,14 +51,13 @@ except ModuleNotFoundError:
     from crawl_runtime import (
         Budget,
         Progress,
-        append_jsonl,
         human_delay,
         item_key,
         merge_new_items,
-        read_jsonl,
         rewrite_jsonl,
     )
     from node_rotator import make_rotator
+    from crawl_gap import DetailFailure, enrich_catalogue, gap_only, load_catalogue
 
 JD_HOME = "https://www.jd.com/"
 HOTITEM_STATE = "crawl_state/jd/hotitem_url.txt"
@@ -129,16 +127,12 @@ def find_hotitem_url(session: Any, rotator: Any, delay: float) -> str:
         return verify_ac_page(page_html)
 
     for url in candidates:
+        if rotator.paused:
+            break
         try:
-            if rotator and rotator.enabled:
-                node = rotator.rotate()
             html, final_url = get_html(session, url, encoding="utf-8",
                                        delay=delay)
-            if rotator and rotator.enabled and node:
-                rotator.mark_success(node)
         except Exception as exc:
-            if rotator and rotator.enabled and node:
-                rotator.mark_failure(node, blocked=True)
             print(f"hotitem probe failed {url}: {type(exc).__name__}")
             continue
         # 锚文本优先
@@ -149,22 +143,18 @@ def find_hotitem_url(session: Any, rotator: Any, delay: float) -> str:
                 return raw
         # 兜底：候选链接逐个抓取验证品类
         for match in any_pattern.finditer(str(html)):
+            if rotator.paused:
+                return ""
             raw = _normalize(match.group(1))
             if "hotitem" not in raw:
                 continue
             try:
-                if rotator and rotator.enabled:
-                    node = rotator.rotate()
                 page, _ = get_html(session, raw, encoding="utf-8", delay=delay)
-                if rotator and rotator.enabled and node:
-                    rotator.mark_success(node)
                 if _verify_ac(page):
                     print(f"JD AC hotitem discovered (verified): {raw}")
                     return raw
                 print(f"hotitem candidate not AC, skip: {raw}")
             except Exception as exc:
-                if rotator and rotator.enabled and node:
-                    rotator.mark_failure(node, blocked=True)
                 print(f"hotitem verify failed {raw}: {type(exc).__name__}")
     return ""
 
@@ -214,7 +204,7 @@ def parse_search_page(html: Any, page: int) -> list[dict[str, Any]]:
 def infer_brand(title: str) -> str:
     text = clean_text(title)
     for name in ("格力", "美的", "海尔", "奥克斯", "TCL", "海信", "科龙",
-                 "长虹", "华凌", "小米", "三菱", "大金", "松下", "志高", "创维"):
+                 "长虹", "华凌", "小米", "三菱电机", "三菱重工", "三菱", "富士通将军", "大金", "松下", "志高", "创维"):
         if name in text:
             return name
     return clean_text(title).split(" ", 1)[0][:24]
@@ -251,12 +241,21 @@ def main() -> int:
     parser.add_argument("--min-records", type=int, default=50)
     parser.add_argument("--progress-dir", default="crawl_state/jd")
     args = parser.parse_args()
+    args.min_records = max(50, args.min_records)
 
+    progress_dir = Path(args.progress_dir)
+    progress = Progress.load(progress_dir)
+    if progress.pause_until > time.time():
+        print("source cooldown in effect")
+        return 10
     session = make_session()
     rotator = make_rotator()
     print(rotator.summary())
+    budget = Budget(args.time_budget)
+    targeted = gap_only()
+    scan = budget.scan_budget()
+    rotator.bind_session(session, scan)
 
-    progress_dir = Path(args.progress_dir)
     hotitem = args.hotitem
     state_file = progress_dir / "hotitem_url.txt"
     if not hotitem and state_file.exists():
@@ -264,67 +263,55 @@ def main() -> int:
     if hotitem and not hotitem.startswith("http"):
         hotitem = f"{JD_HOME}{hotitem}"
     # state 里的 URL 可能来自错误探测（如广告位三脚架榜）——复用前验证品类
-    if hotitem:
-        try:
-            if rotator and rotator.enabled:
-                node = rotator.rotate()
-            page, _final_url = get_html(session, hotitem, encoding="utf-8",
-                                        delay=args.delay)
-            if rotator and rotator.enabled and node:
-                rotator.mark_success(node)
-            if not verify_ac_page(page):
-                print(f"stored hotitem is not AC, rediscover: {hotitem}")
-                hotitem = ""
-        except Exception as exc:
-            if rotator and rotator.enabled and node:
-                rotator.mark_failure(node, blocked=True)
-            print(f"stored hotitem verify failed ({type(exc).__name__}), rediscover")
-            hotitem = ""
-    if not hotitem:
-        if not rotator.enabled:
-            print("FAIL: JD requires proxy node rotation; no hotitem URL known")
-            return 2
-        hotitem = find_hotitem_url(session, rotator, args.delay)
+    if not targeted:
         if hotitem:
-            progress_dir.mkdir(parents=True, exist_ok=True)
-            state_file.write_text(hotitem + "\n", encoding="utf-8")
-        else:
-            print("FAIL: could not discover JD AC hotitem ranking URL")
-            return 2
+            try:
+                page, _final_url = get_html(session, hotitem, encoding="utf-8",
+                                            delay=args.delay)
+                if is_risk_page(page, _final_url):
+                    rotator.pause()
+                    return 2
+                if not verify_ac_page(page):
+                    print(f"stored hotitem is not AC, rediscover: {hotitem}")
+                    hotitem = ""
+            except Exception as exc:
+                print(f"stored hotitem verify failed ({type(exc).__name__}), rediscover")
+                hotitem = ""
+        if not hotitem:
+            if not rotator.enabled:
+                print("FAIL: JD requires proxy node rotation; no hotitem URL known")
+                return 2
+            hotitem = find_hotitem_url(session, rotator, args.delay)
+            if hotitem:
+                progress_dir.mkdir(parents=True, exist_ok=True)
+                state_file.write_text(hotitem + "\n", encoding="utf-8")
+            else:
+                print("FAIL: could not discover JD AC hotitem ranking URL")
+                return 2
 
-    progress = Progress.load(progress_dir)
-    budget = Budget(args.time_budget)
     delay = human_delay(args.delay)
-    all_items: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for line in read_jsonl(progress_dir / "enriched.jsonl"):
-        key = item_key(line)
-        if key and key not in seen:
-            seen.add(key)
-            all_items.append(line)
-
-    page = progress.current_page
-    while not budget.expired():
+    all_items = load_catalogue(progress_dir)
+    page = 1 if progress.scan_complete else progress.current_page
+    if not targeted:
+        progress.scan_complete = False
+    while not targeted and not scan.expired() and not rotator.paused:
         # max_pages=0 表示不限制（0 值语义）
         if args.max_pages and page > args.max_pages:
             break
         url = sales_url(hotitem, page)
         try:
-            if rotator and rotator.enabled:
-                node = rotator.rotate()
             html, final_url = get_html(session, url, encoding="utf-8",
                                        delay=delay)
-            if rotator and rotator.enabled and node:
-                rotator.mark_success(node)
         except Exception as exc:
-            if rotator and rotator.enabled and node:
-                rotator.mark_failure(node, blocked=True)
             print(f"JD page {page} failed: {type(exc).__name__}: {exc}")
             break
         if is_risk_page(html, final_url):
+            rotator.pause()
             print(f"JD page {page} returned risk verification; aborting scan")
             break
         page_items = parse_search_page(html, page)
+        for row in page_items:
+            row["checked_at"] = utc_now()
         if not page_items:
             progress.scan_complete = True
             break
@@ -334,40 +321,32 @@ def main() -> int:
             print(f"JD page {page}: +{added} (total {len(all_items)})")
         progress.current_page = page + 1
         progress.total_items = len(all_items)
+        rewrite_jsonl(progress_dir / "items.jsonl", all_items)
         progress.save(progress_dir)
         page += 1
 
-    # Enrich from item detail pages
-    processed = set(progress.processed_ids)
-    for item in all_items:
-        if budget.expired():
-            break
-        sku = str(item.get("source_product_id", ""))
-        if sku and sku in processed:
-            continue
-        if sku:
-            try:
-                if rotator and rotator.enabled:
-                    node = rotator.rotate()
-                detail, _ = get_html(session, item["source_url"],
-                                     encoding="utf-8", delay=delay)
-                if rotator and rotator.enabled and node:
-                    rotator.mark_success(node)
-                if not is_risk_page(detail, _):
-                    specs = parse_product_specs(detail)
-                    if specs:
-                        item["jd_specs"] = specs
-                        item["detail_url"] = item["source_url"]
-            except Exception as exc:
-                if rotator and rotator.enabled and node:
-                    rotator.mark_failure(node, blocked=True)
-                print(f"JD enrich failed {sku}: {type(exc).__name__}")
-        processed.add(sku)
-        progress.processed_ids = sorted(processed)
-        progress.save(progress_dir)
-        append_jsonl(progress_dir / "enriched.jsonl", item)
+    def fetch_detail(item):
+        sku = str(item["source_product_id"])
+        if not re.fullmatch(r"[1-9]\d*", sku):
+            raise DetailFailure("invalid_sku")
+        url = f"https://item.jd.com/{sku}.html"
+        detail, final_url = get_html(session, url, encoding="utf-8", delay=delay)
+        if is_risk_page(detail, final_url):
+            raise DetailFailure("challenge")
+        if final_url.split("?")[0] != url:
+            raise DetailFailure("model_mismatch")
+        specs = parse_product_specs(detail)
+        if not any(specs.values()):
+            raise DetailFailure("empty")
+        item.update(jd_specs=specs, source_url=url, detail_url=url)
+        return item
 
+    rewrite_jsonl(progress_dir / "items.jsonl", all_items)
+    rotator.bind_session(session, budget)
+    detail_results = enrich_catalogue("JD", all_items, progress_dir, progress,
+                                      budget, fetch_detail, rotator)
     payload = {
+        "detail_results": detail_results,
         "schema_version": "1.0",
         "generated_at": utc_now(),
         "source": "JD",
@@ -375,6 +354,9 @@ def main() -> int:
         "count": len(all_items),
         "items": all_items,
     }
+    if len(all_items) < args.min_records:
+        print(f"FAIL: only {len(all_items)} records (< {args.min_records})")
+        return 1
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=1) + "\n",
@@ -382,10 +364,7 @@ def main() -> int:
     print(f"artifact written: {out} ({len(all_items)} items)")
     if rotator.enabled:
         rotator.save_stats()
-    if len(all_items) < args.min_records:
-        print(f"FAIL: only {len(all_items)} records (< {args.min_records})")
-        return 1
-    if budget.expired():
+    if budget.expired() or rotator.paused:
         print("PARTIAL: time budget expired; progress saved for resume (exit 10)")
         return 10
     return 0

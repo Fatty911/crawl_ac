@@ -1,72 +1,77 @@
 {
   "required_conditions": [
-    {
-      "key": "inverter",
-      "value": true,
-      "label": "变频"
-    },
-    {
-      "key": "ac_type",
-      "value": ["壁挂式", "立柜式"],
-      "label": "壁挂/立柜"
-    }
+    {"key": "inverter", "value": true},
+    {"key": "ac_type", "value": ["壁挂式", "立柜式"]}
   ],
+  "apf_thresholds": {
+    "壁挂式": {"minimum": 5.0, "preferred": 5.3},
+    "立柜式": {"minimum": 4.2, "preferred": 4.5}
+  },
   "default_conditions": [
-    {
-      "key": "throttle_type",
-      "value": "电子膨胀阀",
-      "label": "电子膨胀阀",
-      "negative_label": "非电子膨胀阀"
-    }
+    {"key": "throttle_type", "value": "电子膨胀阀"}
   ],
   "filter_groups": [
-    {
-      "key": "brand",
-      "label": "品牌",
-      "multi": true
-    },
-    {
-      "key": "ac_type",
-      "label": "类型",
-      "options": ["壁挂式", "立柜式"]
-    },
-    {
-      "key": "hp",
-      "label": "匹数",
-      "multi": true
-    },
-    {
-      "key": "energy_grade",
-      "label": "能效等级",
-      "multi": true
-    },
-    {
-      "key": "throttle_type",
-      "label": "节流装置",
-      "options": ["电子膨胀阀", "毛细管", "未知"]
-    },
-    {
-      "key": "coil_rows",
-      "label": "铜管排数",
-      "options": ["双排", "1.6排", "单排", "未知"]
-    },
-    {
-      "key": "refrigerant",
-      "label": "制冷剂",
-      "multi": true
-    }
+    {"key": "ac_type", "label": "机型", "scope": "preference", "multi": true},
+    {"key": "hp", "label": "匹数", "scope": "preference", "multi": true},
+    {"key": "energy_grade", "label": "能效等级", "scope": "preference", "multi": true},
+    {"key": "efficiency", "label": "能效比", "scope": "preference", "options": ["优选 APF"]},
+    {"key": "throttle_type", "label": "节流装置", "scope": "preference"},
+    {"key": "coil_rows", "label": "铜管排数", "scope": "preference", "multi": true},
+    {"key": "brand", "label": "品牌", "multi": true},
+    {"key": "refrigerant", "label": "制冷剂", "multi": true},
+    {"key": "cool_heat_type", "label": "冷暖类型", "multi": true},
+    {"key": "sources", "label": "数据来源", "multi": true},
+    {"key": "official", "label": "官网核验", "options": ["含官网核验", "无官网核验"]},
+    {"key": "proof", "label": "硬件证据", "multi": true},
+    {"key": "review", "label": "来源差异"}
+  ],
+  "ranges": [
+    {"key": "price", "label": "价格（元）", "min": true, "max": true},
+    {"key": "area", "label": "房间面积（㎡）", "exact": true},
+    {"key": "launch_year", "label": "上市年份", "min": true, "max": true},
+    {"key": "apf", "label": "APF", "min": true},
+    {"key": "source_count", "label": "独立来源数", "min": true},
+    {"key": "air_flow", "label": "循环风量（m³/h）", "min": true},
+    {"key": "indoor_noise_max", "label": "内机最高噪音（dB）", "max": true},
+    {"key": "outdoor_noise", "label": "外机最高噪音（dB）", "max": true},
+    {"key": "cooling_capacity", "label": "制冷量（W）", "min": true},
+    {"key": "heating_capacity", "label": "制热量（W）", "min": true},
+    {"key": "cooling_power", "label": "制冷功率（W）", "max": true},
+    {"key": "heating_power", "label": "制热功率（W）", "max": true}
   ],
   "sort_fields": [
-    {"key": "source_count", "label": "数据来源数（多源优先）"},
-    {"key": "apf", "label": "APF 能效比"},
-    {"key": "air_flow", "label": "循环风量"},
-    {"key": "indoor_noise_max", "label": "内机噪音（低优先）"},
-    {"key": "price", "label": "价格"}
+    {"key": "source_count", "label": "独立来源数"},
+    {"key": "apf", "label": "APF"},
+    {"key": "price", "label": "价格（元）"},
+    {"key": "hp", "label": "匹数"},
+    {"key": "energy_grade", "label": "能效等级"},
+    {"key": "throttle_type", "label": "节流装置"},
+    {"key": "coil_rows", "label": "铜管排数"},
+    {"key": "brand", "label": "品牌"},
+    {"key": "ac_type", "label": "类型"},
+    {"key": "title", "label": "型号"},
+    {"key": "air_flow", "label": "循环风量（m³/h）"},
+    {"key": "cooling_capacity", "label": "制冷量（W）"},
+    {"key": "heating_capacity", "label": "制热量（W）"},
+    {"key": "cooling_power", "label": "制冷功率（W）"},
+    {"key": "heating_power", "label": "制热功率（W）"},
+    {"key": "indoor_noise_max", "label": "内机最高噪音（dB）"},
+    {"key": "outdoor_noise", "label": "外机噪音（dB）"},
+    {"key": "refrigerant", "label": "制冷剂"},
+    {"key": "launch_date", "label": "上市时间"}
   ],
   "columns": [
-    "title", "brand", "model", "ac_type", "hp", "cooling_capacity",
-    "heating_capacity", "air_flow", "apf", "energy_grade", "inverter",
-    "indoor_noise", "outdoor_noise", "throttle_type", "coil_rows",
-    "refrigerant", "price", "launch_date", "source_count"
-  ]
+    "title", "brand", "ac_type", "hp", "apf", "energy_grade", "price",
+    "throttle_type", "coil_rows", "source_count", "sources", "review",
+    "cooling_capacity", "heating_capacity", "air_flow", "indoor_noise",
+    "outdoor_noise", "refrigerant", "launch_date"
+  ],
+  "extra_columns": {
+    "indoor_noise": "内机噪音（dB）", "inverter": "变频", "sources": "数据来源",
+    "proof": "硬件证据", "review": "来源差异", "official": "官网核验", "series": "系列", "area": "适用面积",
+    "cool_heat_type": "冷暖类型", "control_mode": "控制方式", "swing_mode": "扫风方式",
+    "color": "机身颜色", "hp_class": "匹数区间", "currency": "币种",
+    "power_spec": "电源规格", "indoor_size": "内机尺寸", "outdoor_size": "外机尺寸",
+    "indoor_weight": "内机重量（kg）", "outdoor_weight": "外机重量（kg）"
+  }
 }

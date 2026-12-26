@@ -1,43 +1,98 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>空调选购数据库 - 前10品牌型号参数</title>
-<link rel="stylesheet" href="styles.css?v=__VERSION__">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>空调选购数据库 · 型号筛选与参数核对</title>
+  <link rel="stylesheet" href="styles.css?v=__VERSION__">
+  <link rel="icon" href="data:,">
 </head>
 <body>
-<header>
-  <h1>❄️ 空调选购数据库</h1>
-  <p class="subtitle">中国空调前10品牌 · 多源型号参数（太平洋热度 + ZOL + 京东销量）· 数据每日更新</p>
+<header class="mast">
+  <div class="inner">
+    <svg width="44" height="44" viewBox="0 0 44 44" fill="none" aria-hidden="true">
+      <rect width="44" height="44" rx="12" fill="#c0f8e4"/>
+      <path d="M10 17h16a4 4 0 1 0-4-4m-9 9h18a3 3 0 1 0-3-3M9 27h14a4 4 0 1 1-4 4" stroke="#0a514e" stroke-width="2.7" stroke-linecap="round"/>
+    </svg>
+    <div><h1>空调选购数据库</h1><p id="updated">正在加载机型和筛选条件…</p></div>
+    <label class="search">
+      <svg width="20" height="20" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" fill="none" aria-hidden="true">
+        <circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/>
+      </svg>
+      <input type="search" id="global-search" placeholder="搜索品牌、型号、参数或数据来源" aria-label="搜索品牌、型号、参数或数据来源">
+    </label>
+  </div>
 </header>
-
-<main>
-  <section class="controls">
-    <div class="filter-bar" id="filter-bar"></div>
-    <div class="range-bar" id="numeric-ranges"></div>
-    <div class="sort-bar">
-      <div class="sort-levels" id="sort-levels"></div>
-      <button id="add-sort-level" class="add-sort-btn">＋ 添加排序关键字</button>
-      <span class="result-count" id="result-count"></span>
+<main class="inner">
+  <section class="admission" aria-label="发布准入">
+    <strong>固定准入</strong>
+    <span>仅变频</span><span>壁挂式 APF ≥ 5.0</span><span>立柜式 APF ≥ 4.2</span>
+    <span class="hint">优选 APF · 挂机 ≥ 5.3，柜机 ≥ 4.5</span>
+  </section>
+  <p id="error" role="alert" hidden></p>
+  <section class="controls" aria-label="筛选机型">
+    <div class="block">
+      <div class="line">
+        <h2>选购偏好</h2>
+        <button id="clear-preferences">清空偏好</button>
+        <button id="restore-preferences">恢复默认</button>
+      </div>
+      <div id="filter-bar" class="facets"></div>
+    </div>
+    <details id="common-panel" class="block">
+      <summary>常见条件 <span class="hint">品牌、面积、预算、年份、噪音与证据</span> <span id="common-count"></span></summary>
+      <div class="line">
+        <span class="hint">同组多选满足任一项即可。设置范围后，缺少该参数的机型将隐藏。</span>
+        <button id="clear-common">清空常见条件</button>
+        <button id="restore-common">恢复默认</button>
+      </div>
+      <div id="common-bar" class="facets"></div>
+      <div id="numeric-ranges"></div>
+    </details>
+    <div class="line block selected">
+      <strong>已选</strong><div id="active-filters"></div>
+      <button id="clear-all">清空全部</button>
+      <button id="reset-all">恢复默认筛选</button>
     </div>
   </section>
-
-  <section class="table-wrap">
-    <table id="data-table">
-      <thead><tr id="table-head"></tr></thead>
-      <tbody id="table-body"></tbody>
-    </table>
+  <section class="results" aria-label="筛选结果">
+    <div class="line toolbar">
+      <h2 id="result-count" role="status" aria-live="polite">正在加载…</h2>
+      <button id="export-all" disabled>导出合格全集</button>
+      <button id="export-current" class="primary" disabled>导出当前结果</button>
+    </div>
+    <div class="line arrangement">
+      <span>排序</span><div id="sort-levels"></div>
+      <button id="add-sort-level">＋ 添加排序关键字</button>
+      <label class="check"><input type="checkbox" id="prefer-sources" checked> 多源优先</label>
+      <details id="columns">
+        <summary>显示列</summary>
+        <div class="column-panel">
+          <p class="hint">基础列和硬件列固定显示，筛选字段自动前置，其余全空列隐藏。</p>
+          <div class="line"><button id="default-columns">恢复默认列</button><button id="all-columns">显示全部</button></div>
+          <div id="column-options"></div>
+        </div>
+      </details>
+    </div>
+    <p class="hint guide">点击型号核对来源和证据，点击列名切换排序。CSV 包含全部参数和来源链接。</p>
+    <div class="table-wrap" tabindex="0" aria-label="机型参数，可横向滚动">
+      <table id="data-table" aria-label="空调机型参数">
+        <thead><tr id="table-head"></tr></thead>
+        <tbody id="table-body"></tbody>
+      </table>
+    </div>
+    <div id="sticky-header" aria-hidden="true" hidden></div>
+    <div class="table-scrollbar" id="table-scrollbar"><div class="table-scrollbar-inner"></div></div>
+    <nav class="line pages" aria-label="结果分页">
+      <button id="prev-page" disabled>上一页</button><span id="page-status"></span><button id="next-page" disabled>下一页</button>
+    </nav>
   </section>
-  <!-- 浮动横向滚动条（在 wrap 外：sticky bottom:0 相对页面滚动容器，钉在视口底部；
-       hover 表格或滚动条时浮现，任意竖向位置可横向滑动） -->
-  <div class="table-scrollbar" id="table-scrollbar"><div class="table-scrollbar-inner"></div></div>
-
-  <footer>
-    <p>数据来源：太平洋电脑网（最热门排序）、中关村在线、京东（15日销量榜）。价格与库存随时变化，站点仅提供结构化选购线索，最终信息以来源页面为准。</p>
-  </footer>
+  <footer>价格与库存可能变化，请以商品页为准。铜管排数和节流装置无可核验证据时标为未知。</footer>
 </main>
-
+<dialog id="evidence-dialog" aria-labelledby="evidence-title">
+  <div class="line"><h2 id="evidence-title"></h2><form method="dialog"><button>关闭</button></form></div>
+  <div id="evidence-body"></div>
+</dialog>
 <script src="app.js?v=__VERSION__"></script>
 </body>
 </html>

@@ -1,5 +1,7 @@
 """Deploy the verified CNB archive without rebuilding or rewriting its payload."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import shutil
@@ -8,6 +10,11 @@ import time
 import urllib.parse
 import urllib.request
 import zipfile
+
+try:
+    from scripts.prepare_pages_payload import MANIFEST, descriptor, validate_site
+except ModuleNotFoundError:
+    from prepare_pages_payload import MANIFEST, descriptor, validate_site
 
 
 def safe_path(value):
@@ -36,12 +43,14 @@ def file_references(value):
         raise ValueError("manifest files must contain relative path strings")
 
 
-def prepare(archive, expected_manifest, site):
+def prepare(archive, expected_manifest, site, *, baseline_only=False):
     site = Path(site)
     if site.exists():
         raise ValueError(f"destination must not exist: {site}")
     with zipfile.ZipFile(archive) as bundle:
         members = bundle.infolist()
+        if len(members) > 256 or sum(m.file_size for m in members) > 128 * 1024 * 1024:
+            raise ValueError("archive exceeds site limits")
         seen = set()
         for entry in members:
             path = safe_path(entry.filename)
@@ -82,34 +91,82 @@ def prepare(archive, expected_manifest, site):
         if not target.is_file():
             raise ValueError(f"manifest references missing file: {reference}")
         if inventory:
-            import hashlib
             if hashlib.sha256(target.read_bytes()).hexdigest() != files[reference]["sha256"]:
                 raise ValueError(f"manifest checksum mismatch: {reference}")
-    print(f"verified CNB site: {len(members)} archive members, {len(references)} references")
+    if not baseline_only or "assets" in manifest:
+        validate_site(site, baseline_only=baseline_only)
+    purpose = "baseline only" if baseline_only else "deployment"
+    print(f"verified CNB {purpose}: {len(members)} archive members, {len(references)} references")
+
+
+def site_url(url):
+    # Pages currently reports the custom domain as HTTP. Never fetch plaintext
+    # or relax validation for other sites.
+    if url in ("http://ac.jiucai.eu.org", "http://ac.jiucai.eu.org/"):
+        url = "https://ac.jiucai.eu.org/"
+    parsed = urllib.parse.urlsplit(url)
+    if (not parsed.hostname or parsed.username is not None or parsed.query or parsed.fragment
+            or not (parsed.scheme == "https" or
+                    (parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1", "::1")))):
+        raise ValueError("invalid Pages target URL")
+    return url.rstrip("/") + "/"
+
+
+def readback(base, name, expected, deadline):
+    url = base + ("" if name == "index.html" else name)
+    request = urllib.request.Request(
+        url + "?cnb_verify=" + str(time.time_ns()),
+        headers={"User-Agent": "Mozilla/5.0 CNB-Pages-Verification",
+                 "Cache-Control": "no-cache", "Pragma": "no-cache", "Accept-Encoding": "identity"},
+    )
+    size, digest = 0, hashlib.sha256()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("site readback deadline exceeded")
+    with urllib.request.urlopen(request, timeout=min(20, remaining)) as response:
+        if response.geturl().split("?")[0] != url:
+            raise ValueError(f"unexpected redirect for {name}")
+        while block := response.read(min(256 * 1024, expected["size"] + 1 - size)):
+            if time.monotonic() > deadline:
+                raise TimeoutError("site readback deadline exceeded")
+            size += len(block)
+            if size > expected["size"]:
+                raise ValueError(f"oversized response: {name}")
+            digest.update(block)
+    if size != expected["size"] or digest.hexdigest() != expected["sha256"]:
+        raise ValueError(f"size or checksum mismatch: {name}")
 
 
 def verify(site, page_url, attempts=12, interval=10):
-    expected = (Path(site) / "data" / "manifest.json").read_bytes()
-    url = urllib.parse.urljoin(page_url.rstrip("/") + "/", "data/manifest.json")
+    base = site_url(page_url)
+    manifest = validate_site(site)
+    expected = {MANIFEST: descriptor((Path(site) / MANIFEST).read_bytes()), **manifest["assets"]}
+    error = "no attempts"
+    deadline = time.monotonic() + 240
     for attempt in range(1, attempts + 1):
-        separator = "&" if "?" in url else "?"
-        request = urllib.request.Request(
-            url + separator + urllib.parse.urlencode({"cnb_verify": time.time_ns()}),
-            headers={"User-Agent": "Mozilla/5.0 CNB-Pages-Verification",
-                     "Cache-Control": "no-cache", "Pragma": "no-cache"},
-        )
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
-                actual = response.read()
-            if actual == expected:
-                print("deployed manifest matches verified CNB payload byte-for-byte")
-                return
-            print(f"manifest mismatch on attempt {attempt}/{attempts}")
+            for name, metadata in expected.items():
+                readback(base, name, metadata, deadline)
+            return {"ok": True, "attempts": attempt, "verified": expected}
         except Exception as exc:
-            print(f"manifest readback attempt {attempt}/{attempts}: {exc}")
+            error = str(exc)
+            print(f"{base} readback attempt {attempt}/{attempts}: {error}")
+        if time.monotonic() + interval >= deadline:
+            break
         if attempt < attempts:
             time.sleep(interval)
-    raise ValueError("deployed manifest did not match verified CNB payload")
+    raise ValueError(f"deployed site did not match verified CNB payload: {error}")
+
+
+def verify_sites(site, urls):
+    def check(url):
+        try:
+            return verify(site, url)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        results = dict(zip(urls, workers.map(check, urls)))
+    return {"ok": bool(results) and all(row["ok"] for row in results.values()), "sites": results}
 
 
 def main():
@@ -117,12 +174,20 @@ def main():
     parser.add_argument("--site", required=True)
     parser.add_argument("--archive")
     parser.add_argument("--manifest")
-    parser.add_argument("--verify-url")
+    parser.add_argument("--baseline-only", action="store_true")
+    parser.add_argument("--verify-url", action="append")
+    parser.add_argument("--report", type=Path)
     args = parser.parse_args()
     if args.verify_url:
-        verify(args.site, args.verify_url)
+        result = verify_sites(args.site, args.verify_url)
+        encoded = json.dumps(result, ensure_ascii=False, indent=2)
+        if args.report:
+            args.report.write_text(encoded, encoding="utf-8")
+        print(encoded)
+        if not result["ok"]:
+            raise SystemExit(1)
     elif args.archive and args.manifest:
-        prepare(args.archive, args.manifest, args.site)
+        prepare(args.archive, args.manifest, args.site, baseline_only=args.baseline_only)
     else:
         parser.error("provide --archive and --manifest, or --verify-url")
 

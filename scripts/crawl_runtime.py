@@ -37,6 +37,10 @@ class Progress:
     processed_ids: list[str] = field(default_factory=list)
     total_items: int = 0
     current_keyword: int = 0
+    failures: dict[str, dict[str, Any]] = field(default_factory=dict)
+    gap_attempts: list[int] = field(default_factory=list)
+    search_after: dict[str, int] = field(default_factory=dict)
+    pause_until: int = 0
 
     @classmethod
     def load(cls, progress_dir: Path) -> "Progress":
@@ -55,6 +59,11 @@ class Progress:
             scan_complete=bool(raw.get("scan_complete", False)),
             processed_ids=[str(value) for value in processed] if isinstance(processed, list) else [],
             total_items=int(raw.get("total_items", 0) or 0),
+            current_keyword=int(raw.get("current_keyword", 0) or 0),
+            failures=raw.get("failures", {}),
+            gap_attempts=raw.get("gap_attempts", []),
+            search_after=raw.get("search_after", {}),
+            pause_until=int(raw.get("pause_until", 0) or 0),
         )
 
     def save(self, progress_dir: Path) -> None:
@@ -64,9 +73,16 @@ class Progress:
             "scan_complete": self.scan_complete,
             "processed_ids": self.processed_ids,
             "total_items": self.total_items,
+            "current_keyword": self.current_keyword,
+            "failures": self.failures,
+            "gap_attempts": self.gap_attempts,
+            "search_after": self.search_after,
+            "pause_until": self.pause_until,
         }
         path = progress_dir / PROGRESS_NAME
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(path)
 
 
 class Budget:
@@ -83,6 +99,16 @@ class Budget:
         if self.deadline is None:
             return float("inf")
         return max(0.0, self.deadline - time.monotonic())
+
+    def timeout(self, seconds: float) -> float:
+        remaining = self.remaining()
+        if remaining <= 0:
+            raise TimeoutError("crawl budget exhausted")
+        return min(seconds, remaining)
+
+    def scan_budget(self):
+        """Keep at least half of a bounded cycle available for queued details."""
+        return Budget(self.remaining() / 2) if self.deadline is not None else self
 
 
 def human_delay(default_delay: float) -> float:
@@ -127,10 +153,12 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 def rewrite_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(
         "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records),
         encoding="utf-8",
     )
+    temporary.replace(path)
 
 
 def merge_new_items(

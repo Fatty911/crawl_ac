@@ -9,11 +9,13 @@ import json
 import sys
 from pathlib import Path
 
-try:
-    from scripts.merge_data import tier_apf_floor
-except ModuleNotFoundError:
-    from merge_data import tier_apf_floor
-from typing import Any
+if __package__:
+    from . import merge_data as ac
+    from .verify_publish_superset import regressions
+else:
+    import merge_data as ac
+    from verify_publish_superset import regressions
+
 
 REQUIRED_ITEM_FIELDS = (
     "identity_key",
@@ -30,64 +32,72 @@ REQUIRED_ITEM_FIELDS = (
 )
 
 
-def audit_payload(payload: dict[str, Any], baseline: dict[str, Any] | None = None) -> list[str]:
-    errors: list[str] = []
+def audit_payload(payload: dict, baseline: dict | None = None) -> list[str]:
     items = payload.get("items")
-    if not isinstance(items, list):
-        return ["items missing or not a list"]
-
-    seen_identities: set[str] = set()
+    if not isinstance(items, list) or not items:
+        return ["items missing or empty"]
+    errors = []
+    if payload.get("count", len(items)) != len(items):
+        errors.append("count mismatch")
+    retired = ac.quarantine.ledger(payload)
+    seen, sources = set(), set()
     for index, item in enumerate(items):
         label = f"item[{index}]"
-        for field in REQUIRED_ITEM_FIELDS:
-            if field not in item:
-                errors.append(f"{label}: missing field {field}")
-        identity = item.get("identity_key")
-        if identity:
-            if identity in seen_identities:
-                errors.append(f"{label}: duplicate identity {identity}")
-            seen_identities.add(identity)
-        ac_type = str(item.get("ac_type") or "")
-        if ac_type not in ("壁挂式", "立柜式"):
-            errors.append(f"{label}: ineligible ac_type {ac_type!r}")
-        if item.get("inverter") is not True:
-            errors.append(f"{label}: ineligible inverter {item.get('inverter')!r}")
-        apf = item.get("apf")
+        if not isinstance(item, dict):
+            errors.append(f"{label}: invalid record")
+            continue
         try:
-            apf_value = float(apf) if apf not in (None, "") else None
-        except (TypeError, ValueError):
-            apf_value = None
-        if apf_value is None:
-            errors.append(f"{label}: missing apf")
+            if ac.quarantine.clean(item, retired) != item:
+                errors.append(f"{label}: retired Suning link or evidence")
+        except ValueError as exc:
+            errors.append(f"{label}: {exc}")
+        for field in (*REQUIRED_ITEM_FIELDS, *ac.HARDWARE):
+            if field not in item:
+                errors.append(f"{label}: missing {field}")
+        key = ac.identity_of(item)
+        if not key or key != item.get("identity_key"):
+            errors.append(f"{label}: unverified identity {key}")
+        if key in seen:
+            errors.append(f"{label}: duplicate identity {key}")
+        seen.add(key)
+        valid, reasons = ac.check_publication(dict(item))
+        if not valid:
+            errors.extend(f"{label}: {r}" for r in reasons)
+        names = item.get("atomic_source_names") or []
+        if (not isinstance(names, list) or not names or
+                any(not name or name != ac.canonical_source(name) for name in names)
+                or len(names) != len(set(names)) or item.get("source_count") != len(names)):
+            errors.append(f"{label}: invalid independent source_count or names")
         else:
-            floor = tier_apf_floor(ac_type, item.get("hp"))
-            if apf_value < floor:
-                errors.append(f"{label}: apf {apf_value} < floor {floor}")
-        for name in ("throttle_type", "coil_rows"):
-            if name not in item:
-                errors.append(f"{label}: missing {name}")
-
-    if baseline:
-        baseline_items = baseline.get("items")
-        if isinstance(baseline_items, list):
-            baseline_ids = {b.get("identity_key") for b in baseline_items}
-            current_ids = {i.get("identity_key") for i in items}
-            regressed = baseline_ids - current_ids
-            if regressed:
-                errors.append(
-                    f"source regression: {len(regressed)} published identities "
-                    f"disappeared: {sorted(regressed)[:5]}..."
-                )
-            # 来源整体回归：任何来源从基线消失
-            baseline_sources = set()
-            for b in baseline_items:
-                baseline_sources.update(b.get("atomic_source_names") or [])
-            current_sources = set()
-            for i in items:
-                current_sources.update(i.get("atomic_source_names") or [])
-            missing_sources = baseline_sources - current_sources
-            if missing_sources:
-                errors.append(f"source regression: {sorted(missing_sources)}")
+            sources.update(names)
+        if not item.get("source_urls") or not all(ac.safe_url(u) for u in item["source_urls"]):
+            errors.append(f"{label}: invalid source_urls")
+        for field in ac.HARD_FIELDS:
+            value = ac.normalized_value(field, item.get(field))
+            facts = item.get("field_evidence", {}).get(field, [])
+            resolved, _, disputed = ac.resolve_reading(field, facts, key, item.get("brand"))
+            if disputed or resolved != value:
+                errors.append(f"{label}: {field} disagrees with evidence or is unresolved")
+            if any(f.get("model") and ac.normalize_model_identity(f["model"]) != key for f in facts):
+                errors.append(f"{label}: mismatched {field} evidence model")
+            if not any(ac.safe_url(f.get("url")) and ac.normalized_value(field, f.get("value")) == value
+                       and (field != "inverter" or f.get("value") is True) for f in facts):
+                errors.append(f"{label}: missing positive {field} evidence")
+        for field in ac.HARDWARE:
+            value = item.get(field)
+            proof = item.get("hardware_evidence", {}).get(field)
+            if value == "未知" and proof is None:
+                continue
+            if (not ac.verified_hardware(field, proof, key) or proof["value"] != value
+                    or field in item.get("conflicts", {})):
+                errors.append(f"{label}: missing or conflicting evidence for {field}")
+    if "sources" in payload and sources != set(payload["sources"]):
+        errors.append("payload source inventory mismatch")
+    if baseline is not None:
+        if not baseline.get("items"):
+            errors.append("missing published baseline")
+        else:
+            errors.extend(regressions(baseline, payload))
     return errors
 
 
@@ -99,7 +109,7 @@ def main() -> int:
 
     payload = json.loads(Path(args.payload).read_text(encoding="utf-8"))
     baseline = None
-    if args.baseline and Path(args.baseline).exists():
+    if args.baseline:
         baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
 
     errors = audit_payload(payload, baseline)

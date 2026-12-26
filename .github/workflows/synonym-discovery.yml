@@ -51,7 +51,7 @@ jobs:
           for spec in "crawl-pconline.yml:pconline-data-:data/raw/pconline/latest.json:50" \
                       "crawl-suning.yml:suning-data-:data/raw/suning/latest.json:50" \
                       "crawl-zol.yml:zol-data-:data/raw/zol/latest.json:50" \
-                      "crawl-jd-tower.yml:jd-tower-data-:data/raw/jd/tower/latest.json:5"; do
+                      "crawl-jd-tower.yml:jd-tower-data-:data/raw/jd/tower/latest.json:50"; do
             IFS=: read -r wf prefix out minr <<< "$spec"
             mkdir -p "$(dirname "$out")"
             python scripts/download_latest_crawler_artifact.py \
@@ -60,7 +60,9 @@ jobs:
               2>/dev/null
           done
           set -e
-          gh release download data-latest --pattern ac-latest.json --dir dist || true
+          python scripts/download_verified_release.py --repo "$GITHUB_REPOSITORY" --no-legacy --dir verified
+          python scripts/prepare_cnb_pages.py --archive verified/verified-site.zip --manifest verified/manifest.json --site previous --baseline-only
+          python scripts/preserve_publish_baseline.py --rebuild --baseline previous/data/latest.json --cache crawl_state/hardware_cache.json --output dist/ac-latest.json
           echo "AVAILABLE=$(ls data/raw/*/latest.json data/raw/jd/tower/latest.json 2>/dev/null | tr '\n' ' ')" >> "$GITHUB_ENV"
 
       - name: Detect synonym conflicts

@@ -80,6 +80,7 @@ def main() -> int:
     parser.add_argument("--output", required=True)
     parser.add_argument("--min-records", type=int, default=50)
     args = parser.parse_args()
+    args.min_records = max(50, args.min_records)
     token = os.getenv("GITHUB_TOKEN")
     if not token:
         print("GITHUB_TOKEN is required", file=sys.stderr)
@@ -90,7 +91,7 @@ def main() -> int:
             "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "crawl-laptops-pipeline",
+            "User-Agent": "crawl-ac-pipeline",
         }
     )
     try:

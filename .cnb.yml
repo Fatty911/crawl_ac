@@ -66,7 +66,7 @@ main:
             python scripts/validate_storage_policy.py
             python scripts/validate_syntax.py .github/workflows/*.yml scripts/*.py docs/*.html docs/*.js docs/*.css
   api_trigger:
-    # 半月增量爬取（每月 3/18 日 03:30 Asia/Shanghai，8 源错峰）
+    # 每日北京时间 03:30 定向补缺，3/18 日改为常规增量
     # 增量闭环：crawl_state 断点+hardware_cache 用 git add -f 回仓（对齐 GitHub crawl-jd.yml:125/140、hardware-enrich.yml:79）；
     # 发布基线取线上站点当前数据，发布物（docs/data、release、dist 被 .gitignore:10-12 忽略）不入仓
     # 代理：PROXY_SUBSCRIPTIONS 走 CNB 仓库环境变量，缺失即失败，禁止直连裸爬
@@ -123,7 +123,7 @@ main:
             # 只使用最新完整 immutable CNB Release；下载或校验失败即中止，不退回仓内旧 docs/旧 Pages/空数据。
             rm -rf /tmp/cnb-verified-baseline-assets /tmp/cnb-verified-baseline-site
             python scripts/download_verified_release.py --repo Fatty911/crawl_ac --no-legacy --dir /tmp/cnb-verified-baseline-assets
-            python scripts/prepare_cnb_pages.py --archive /tmp/cnb-verified-baseline-assets/verified-site.zip --manifest /tmp/cnb-verified-baseline-assets/manifest.json --site /tmp/cnb-verified-baseline-site
+            python scripts/prepare_cnb_pages.py --archive /tmp/cnb-verified-baseline-assets/verified-site.zip --manifest /tmp/cnb-verified-baseline-assets/manifest.json --site /tmp/cnb-verified-baseline-site --baseline-only
             python - <<'PY'
             import json, shutil
             from pathlib import Path
@@ -143,89 +143,39 @@ main:
             shutil.copyfile(source, target)
             print(f"verified immutable baseline: {len(rows)} rows -> {target}")
             PY
-        - name: 爬取-浏览器源并行
+            python scripts/preserve_publish_baseline.py --rebuild --baseline baseline/ac-latest.json --cache crawl_state/hardware_cache.json --output baseline/current.json
+            python scripts/audit_pages_payload.py --payload baseline/current.json --baseline baseline/ac-latest.json
+            python scripts/analyze_single_source.py --payload baseline/current.json --output data/work/gap-plan.json
+        - name: 单代理串行增量与定向补缺
           script: |
+            set -e
             . /tmp/proxy.sh
-            # 时段分档（用户裁定 2026-10-01）：夜间（23:00-08:00，容器时区 Asia/Shanghai）
-            # debug_mode（对齐 GitHub workflow_dispatch inputs.debug_mode）：
-            # DEBUG_MODE=true 强制小批量，过作息窗口也能跑通全链并刷新 Pages 日期
-            if [ "${DEBUG_MODE:-false}" = "true" ]; then
-              MODE="debug小批量"
-              MR=20; BN_MR=20; MO_MR=20; TE_MR=20; UN_MR=20; UN_SL=240
-              TB=300; TB_B=300; TB_Z=300
-              echo "DEBUG_MODE=true: 强制小批量（每源约 20 条）"
-            fi
-            # 自动小批量——浏览器源 time-budget 缩到 300s，让全链夜里也能完整推进；日间恢复全量。
-            HOUR=$(date +%H)
-            if [ "$HOUR" -ge 23 ] || [ "$HOUR" -lt 8 ]; then
-              MODE="夜间小批量"; TB_B=300; TB_Z=300
-            else
-              MODE="日间全量";   TB_B=1500; TB_Z=1800
-            fi
-            echo "爬取模式：$MODE（hour=$HOUR）"
-            # 浏览器类三源并行（用户裁定 2026-10-01：源间并行、单源失败不影响其它源与下游）。
-            # 三源各需 playwright chromium，2 CPU 容器下 3 并发为内存上界；`|| echo` 兜底 +
-            # 后台任务组，进程级失败只影响自身；并发输出轮流保活，规避 10 分钟无输出强杀。
-            python scripts/crawl_gree.py --output data/raw/gree/latest.json --time-budget "$TB_B" --min-records 5 --proxy "http://127.0.0.1:7890"               || echo "⚠️ Gree 单源失败" &
-            python scripts/crawl_midea.py --output data/raw/midea/latest.json --time-budget "$TB_B" --min-records 5 --proxy "http://127.0.0.1:7890"               || echo "⚠️ Midea 单源失败" &
-            python scripts/crawl_zol.py --output data/raw/zol/latest.json --progress-dir crawl_state/zol --time-budget "$TB_Z" --min-records 50               || echo "⚠️ ZOL 单源失败" &
-            wait
-            echo "浏览器源并行结束（$MODE）：$(ls data/raw/*/latest.json 2>/dev/null | wc -l) 个产物"
-        - name: 爬取-HTTP源并行
-          script: |
-            . /tmp/proxy.sh
-            # HTTP 类五源并行（requests 类采集，无 playwright，并发无内存压力）。
-            # 夜间分档：HTTP 组 min-records 50→20、time-budget 1800→300（leader/jd_tower 已是 600）。
-            HOUR=$(date +%H)
-            if [ "$HOUR" -ge 23 ] || [ "$HOUR" -lt 8 ]; then
-              MODE="夜间小批量"; MR=20; TB=300
-            else
-              MODE="日间全量";   MR=50; TB=1800
-            fi
-            echo "爬取模式：$MODE（hour=$HOUR）"
-            # 各源 progress-dir 独立（crawl_state/<源>），并发无状态冲突。
-            python scripts/crawl_leader.py --output data/raw/leader/latest.json --time-budget 600 --delay 0.8 --min-records 5               || echo "⚠️ Leader 单源失败" &
-            python scripts/crawl_jd_tower.py --output data/raw/jd/tower/latest.json --time-budget 600 --delay 3 --min-records 5               --rank-ids 687338,3842154,686932,680925,687754,3842156,1883785,687312               || echo "⚠️ JD排行榜 单源失败" &
-            python scripts/crawl_jd.py --output data/raw/jd/latest.json --progress-dir crawl_state/jd --time-budget "$TB" --min-records "$MR"               || echo "⚠️ JD 单源失败" &
-            python scripts/crawl_pconline.py --output data/raw/pconline/latest.json --progress-dir crawl_state/pconline --time-budget "$TB" --min-records "$MR"               || echo "⚠️ PConline 单源失败" &
-            python scripts/crawl_suning.py --output data/raw/suning/latest.json --progress-dir crawl_state/suning --time-budget "$TB" --min-records "$MR"               || echo "⚠️ Suning 单源失败" &
-            wait
-            echo "HTTP 源并行结束（$MODE）：$(ls data/raw/*/latest.json 2>/dev/null | wc -l) 个产物"
-        - name: 清理代理环境
-          script: python scripts/setup_proxy_runtime.py --clear
+            mode="${AC_MODE:-regular}"
+            if [ "${DEBUG_MODE:-false}" = "true" ]; then mode=gaps; fi
+            python scripts/collect_sources.py --mode "$mode"
         - name: 合并-增量保留基线
           script: |
             set -e
-            mkdir -p data/work release
-            AVAILABLE=""
-            for f in data/raw/pconline/latest.json data/raw/zol/latest.json data/raw/jd/latest.json \
-                     data/raw/gree/latest.json data/raw/midea/latest.json data/raw/leader/latest.json \
-                     data/raw/suning/latest.json data/raw/jd/tower/latest.json; do
-              [ -s "$f" ] && AVAILABLE="$AVAILABLE $f"
-            done
-            if [ -z "$AVAILABLE" ]; then
-              echo "❌ 八个源全部失败，无数据可合并"
-              exit 1
+            [ -s data/work/inputs.json ] || exit 0
+            python scripts/preserve_publish_baseline.py --candidate data/work/candidate.json --baseline baseline/current.json --cache crawl_state/hardware_cache.json --output release/ac-latest.json
+            if [ "${AC_HARDWARE_ENRICH:-false}" = "true" ]; then
+              command -v opencode >/dev/null || { apt-get update -qq && apt-get install -y -qq npm && npm install -g opencode-ai; }
+              . /tmp/proxy.sh
+              python scripts/ai_extract_hardware.py --input release/ac-latest.json --output release/ac-latest.json --max-items 24 --seconds 600
             fi
-            echo "参与合并的源:$AVAILABLE"
-            python scripts/merge_data.py $AVAILABLE \
-              --output data/work/candidate.json \
-              --rejected-output data/work/rejected.json \
-              --min-source-records 50
-            python scripts/preserve_publish_baseline.py \
-              --candidate data/work/candidate.json \
-              --baseline baseline/ac-latest.json \
-              --cache crawl_state/hardware_cache.json \
-              --output release/ac-latest.json
-            # 对齐 GitHub merge-and-filter.yml:150-157：superset 防缩水 + audit 防字段/源回归（CNB 原稿漏挂）
-            python scripts/verify_publish_superset.py \
-              --baseline baseline/ac-latest.json \
-              --candidate release/ac-latest.json
-            python scripts/audit_pages_payload.py \
-              --payload release/ac-latest.json \
-              --baseline baseline/ac-latest.json
+            python scripts/verify_publish_superset.py --baseline baseline/current.json --candidate release/ac-latest.json
+            python scripts/audit_pages_payload.py --payload release/ac-latest.json --baseline baseline/current.json
+            python scripts/analyze_single_source.py --payload release/ac-latest.json --previous baseline/current.json --output dist/single-source-report.json
+            python - <<'PY'
+            import json, subprocess
+            inputs = json.load(open("data/work/inputs.json"))
+            subprocess.run(["python", "scripts/analysis/merge_evidence_report.py", "--raw", *inputs, "--merged", "release/ac-latest.json", "--rejected", "data/work/rejected.json", "--output", "dist/merge-evidence-report.json"], check=True)
+            PY
+        - name: 清理代理环境
+          script: python scripts/setup_proxy_runtime.py --clear
         - name: 发布到docs
           script: |
+            [ -s data/work/inputs.json ] || exit 0
             set -e
             # prepare_pages_payload.py:29-56 会把 docs/data/latest.json / filter_conditions.json / manifest.json 写入 docs/
             python scripts/prepare_pages_payload.py \
@@ -235,11 +185,15 @@ main:
         - name: 推送数据到GitHub Release
           timeout: 25m
           script: |
+            [ -s data/work/inputs.json ] || exit 0
             set -e
+            newest=$(python scripts/download_verified_release.py --repo Fatty911/crawl_ac --no-legacy --print-tag)
+            test "$newest" = "$(cat /tmp/cnb-verified-baseline-assets/selected-release.txt)"
             python scripts/publish_github_release.py --site-dir docs --repo Fatty911/crawl_ac --workflow cnb-pages.yml
         - name: 发布到Cloudflare Pages
           image: node:22
           script: |
+            [ -s data/work/inputs.json ] || exit 0
             set -e
             if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
               echo "❌ 未注入 CLOUDFLARE_API_TOKEN：本流水线经 imports 引用 xuerui911-mirror/crawl-secrets env.yml，请检查该私仓。"
@@ -267,6 +221,7 @@ main:
             [ "$OK" = 1 ] || { echo "❌ wrangler 两次部署均失败"; exit 1; }
         - name: 发布到Codeberg Pages
           script: |
+            [ -s data/work/inputs.json ] || exit 0
             if [ -z "$CODEBERG_TOKEN" ]; then
               echo "未注入 CODEBERG_TOKEN：本流水线经 imports 引用 xuerui911-mirror/crawl-secrets env.yml，请检查该私仓。"
               exit 1
@@ -299,46 +254,6 @@ main:
             rm -f /tmp/cb-askpass.sh
             rm -rf "$W"
 
-        - name: 线上验收-manifest回读
-          script: |
-            set -e
-            # 对齐 GitHub deploy-pages.yml:81-118 回读等值比较（CNB 原稿缺失）
-            python - <<'PY'
-            import json, time, urllib.request
-            with open('docs/data/manifest.json', encoding='utf-8') as f:
-                expected = json.load(f)
-            def poll(url, attempts, hard):
-                error = "not attempted"
-                for attempt in range(attempts):
-                    try:
-                        req = urllib.request.Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "pages-readback"})
-                        with urllib.request.urlopen(req, timeout=20) as r:
-                            actual = json.load(r)
-                        if actual == expected:
-                            print(f"线上验收通过: {url} rowCount={actual.get('rowCount')}")
-                            return None
-                        error = "deployed manifest != staged"
-                    except Exception as exc:
-                        error = repr(exc)[:200]
-                    time.sleep(10)
-                if hard:
-                    raise SystemExit(f"❌ {url} 验收失败: {error}")
-                print(f"⚠️ {url} 暂未就绪（Codeberg 自定义域待 DNS 生效后自动可见）: {error}")
-                return error
-            poll("https://ac2.jiucai.eu.org/data/manifest.json", 12, True)
-            poll("https://crawl-ac.pages.dev/data/manifest.json", 3, False)
-            poll("https://ac3.jiucai.eu.org/data/manifest.json", 2, False)
-            PY
-        - name: Pages线上验证
-          script: |
-            # 验收目标统一为本流水线实际发布站（原稿 ac2 无任何仓库证据；CF 项目名 crawl-ac → pages.dev 域，
-            # 且 pages_verify.py:22 默认 ac.jiucai.eu.org 属 GitHub Pages 旧链路域）；渲染级验证保持 GitHub 非阻断语义（pages-verify.yml:47-50）
-            export PAGES_VERIFY_URL=https://crawl-ac.pages.dev
-            pip install playwright >/dev/null 2>&1 || true
-            python -m playwright install chromium-headless-shell || echo "playwright 安装失败，跳过线上验证"
-            python scripts/pages_verify.py --output verify_report.json --expected-count 0 \
-              || echo "Pages 线上验证未通过（详见 verify_report.json）"
-
         - name: 回推增量状态
           script: |
             set -e
@@ -353,6 +268,14 @@ main:
               git commit -m "chore: 半月增量爬取+发布 [skip ci]"
               git push "https://${CNB_TOKEN_USER_NAME:-cnb}:${CNB_TOKEN}@cnb.cool/xuerui911-mirror/crawl_ac.git" HEAD:main
             fi
+        - name: 逐站校验发布文件与筛选行为
+          script: |
+            set -e
+            [ -s data/work/inputs.json ] || exit 0
+            status=0
+            python scripts/prepare_cnb_pages.py --site docs --verify-url https://ac2.jiucai.eu.org --verify-url https://crawl-ac.pages.dev --verify-url https://ac3.jiucai.eu.org --report readback.json || status=1
+            python scripts/pages_verify.py --site docs --url https://ac2.jiucai.eu.org --url https://crawl-ac.pages.dev --url https://ac3.jiucai.eu.org --output verify_report.json || status=1
+            exit "$status"
       failStages:
         - name: 清理代理
           script: python scripts/setup_proxy_runtime.py --clear 2>/dev/null || true
@@ -442,7 +365,7 @@ main:
               你是空调爬虫修复专家。阅读 _fail_context_.md 中的失败上下文。
               这是第1轮修复（最多2轮）。分析根因后修改代码。
               规则：不伪造数据、不折叠真冲突、不删校验、不降防护。
-              APF分档壁挂≥5.0/柜机≥4.2，大匹数hp>1.5与柜机同线≥4.2/4.5。
+              APF分档壁挂≥5.0/柜机≥4.2，不按匹数降低壁挂准入线。
               修复后写报告到 _fix_report_.md。
             userPrompt: |
               读取 _fail_context_.md，分析失败并修复。修复后写报告到 _fix_report_.md。
@@ -497,8 +420,8 @@ main:
             echo "审查结果: $VERDICT"
             [ "$VERDICT" = "PASS" ] && echo "✅ 修复通过" || { echo "❌ 修复未通过"; exit 1; }
 
-  "crontab: 30 3 3,18 * *":
-    # 半月增量爬取（每月 3/18 日 03:30 Asia/Shanghai，8 源错峰）
+  "crontab: 30 3 * * *":
+    # 每日北京时间 03:30 定向补缺，3/18 日改为常规增量
     # 增量闭环：crawl_state 断点+hardware_cache 用 git add -f 回仓（对齐 GitHub crawl-jd.yml:125/140、hardware-enrich.yml:79）；
     # 发布基线取线上站点当前数据，发布物（docs/data、release、dist 被 .gitignore:10-12 忽略）不入仓
     # 代理：PROXY_SUBSCRIPTIONS 走 CNB 仓库环境变量，缺失即失败，禁止直连裸爬
@@ -541,7 +464,7 @@ main:
             # 只使用最新完整 immutable CNB Release；下载或校验失败即中止，不退回仓内旧 docs/旧 Pages/空数据。
             rm -rf /tmp/cnb-verified-baseline-assets /tmp/cnb-verified-baseline-site
             python scripts/download_verified_release.py --repo Fatty911/crawl_ac --no-legacy --dir /tmp/cnb-verified-baseline-assets
-            python scripts/prepare_cnb_pages.py --archive /tmp/cnb-verified-baseline-assets/verified-site.zip --manifest /tmp/cnb-verified-baseline-assets/manifest.json --site /tmp/cnb-verified-baseline-site
+            python scripts/prepare_cnb_pages.py --archive /tmp/cnb-verified-baseline-assets/verified-site.zip --manifest /tmp/cnb-verified-baseline-assets/manifest.json --site /tmp/cnb-verified-baseline-site --baseline-only
             python - <<'PY'
             import json, shutil
             from pathlib import Path
@@ -561,81 +484,32 @@ main:
             shutil.copyfile(source, target)
             print(f"verified immutable baseline: {len(rows)} rows -> {target}")
             PY
-        - name: 爬取-浏览器源并行
+            python scripts/preserve_publish_baseline.py --rebuild --baseline baseline/ac-latest.json --cache crawl_state/hardware_cache.json --output baseline/current.json
+            python scripts/audit_pages_payload.py --payload baseline/current.json --baseline baseline/ac-latest.json
+            python scripts/analyze_single_source.py --payload baseline/current.json --output data/work/gap-plan.json
+        - name: 单代理串行增量与定向补缺
           script: |
+            set -e
             . /tmp/proxy.sh
-            # 时段分档（用户裁定 2026-10-01）：夜间（23:00-08:00，容器时区 Asia/Shanghai）
-            # 自动小批量——浏览器源 time-budget 缩到 300s，让全链夜里也能完整推进；日间恢复全量。
-            HOUR=$(date +%H)
-            if [ "$HOUR" -ge 23 ] || [ "$HOUR" -lt 8 ]; then
-              MODE="夜间小批量"; TB_B=300; TB_Z=300
-            else
-              MODE="日间全量";   TB_B=1500; TB_Z=1800
-            fi
-            echo "爬取模式：$MODE（hour=$HOUR）"
-            # 浏览器类三源并行（用户裁定 2026-10-01：源间并行、单源失败不影响其它源与下游）。
-            # 三源各需 playwright chromium，2 CPU 容器下 3 并发为内存上界；`|| echo` 兜底 +
-            # 后台任务组，进程级失败只影响自身；并发输出轮流保活，规避 10 分钟无输出强杀。
-            python scripts/crawl_gree.py --output data/raw/gree/latest.json --time-budget "$TB_B" --min-records 5 --proxy "http://127.0.0.1:7890"               || echo "⚠️ Gree 单源失败" &
-            python scripts/crawl_midea.py --output data/raw/midea/latest.json --time-budget "$TB_B" --min-records 5 --proxy "http://127.0.0.1:7890"               || echo "⚠️ Midea 单源失败" &
-            python scripts/crawl_zol.py --output data/raw/zol/latest.json --progress-dir crawl_state/zol --time-budget "$TB_Z" --min-records 50               || echo "⚠️ ZOL 单源失败" &
-            wait
-            echo "浏览器源并行结束（$MODE）：$(ls data/raw/*/latest.json 2>/dev/null | wc -l) 个产物"
-        - name: 爬取-HTTP源并行
-          script: |
-            . /tmp/proxy.sh
-            # HTTP 类五源并行（requests 类采集，无 playwright，并发无内存压力）。
-            # 夜间分档：HTTP 组 min-records 50→20、time-budget 1800→300（leader/jd_tower 已是 600）。
-            HOUR=$(date +%H)
-            if [ "$HOUR" -ge 23 ] || [ "$HOUR" -lt 8 ]; then
-              MODE="夜间小批量"; MR=20; TB=300
-            else
-              MODE="日间全量";   MR=50; TB=1800
-            fi
-            echo "爬取模式：$MODE（hour=$HOUR）"
-            # 各源 progress-dir 独立（crawl_state/<源>），并发无状态冲突。
-            python scripts/crawl_leader.py --output data/raw/leader/latest.json --time-budget 600 --delay 0.8 --min-records 5               || echo "⚠️ Leader 单源失败" &
-            python scripts/crawl_jd_tower.py --output data/raw/jd/tower/latest.json --time-budget 600 --delay 3 --min-records 5               --rank-ids 687338,3842154,686932,680925,687754,3842156,1883785,687312               || echo "⚠️ JD排行榜 单源失败" &
-            python scripts/crawl_jd.py --output data/raw/jd/latest.json --progress-dir crawl_state/jd --time-budget "$TB" --min-records "$MR"               || echo "⚠️ JD 单源失败" &
-            python scripts/crawl_pconline.py --output data/raw/pconline/latest.json --progress-dir crawl_state/pconline --time-budget "$TB" --min-records "$MR"               || echo "⚠️ PConline 单源失败" &
-            python scripts/crawl_suning.py --output data/raw/suning/latest.json --progress-dir crawl_state/suning --time-budget "$TB" --min-records "$MR"               || echo "⚠️ Suning 单源失败" &
-            wait
-            echo "HTTP 源并行结束（$MODE）：$(ls data/raw/*/latest.json 2>/dev/null | wc -l) 个产物"
-        - name: 清理代理环境
-          script: python scripts/setup_proxy_runtime.py --clear
+            python scripts/collect_sources.py --mode "auto"
         - name: 合并-增量保留基线
           script: |
             set -e
-            mkdir -p data/work release
-            AVAILABLE=""
-            for f in data/raw/pconline/latest.json data/raw/zol/latest.json data/raw/jd/latest.json \
-                     data/raw/gree/latest.json data/raw/midea/latest.json data/raw/leader/latest.json \
-                     data/raw/suning/latest.json data/raw/jd/tower/latest.json; do
-              [ -s "$f" ] && AVAILABLE="$AVAILABLE $f"
-            done
-            if [ -z "$AVAILABLE" ]; then
-              echo "❌ 八个源全部失败，无数据可合并"
-              exit 1
-            fi
-            echo "参与合并的源:$AVAILABLE"
-            python scripts/merge_data.py $AVAILABLE \
-              --output data/work/candidate.json \
-              --rejected-output data/work/rejected.json \
-              --min-source-records 50
-            python scripts/preserve_publish_baseline.py \
-              --candidate data/work/candidate.json \
-              --baseline baseline/ac-latest.json \
-              --cache crawl_state/hardware_cache.json \
-              --output release/ac-latest.json
-            # 对齐 GitHub merge-and-filter.yml:150-157：superset 防缩水 + audit 防字段/源回归（CNB 原稿漏挂）
-            python scripts/verify_publish_superset.py \
-              --baseline baseline/ac-latest.json \
-              --candidate release/ac-latest.json
-            python scripts/audit_pages_payload.py \
-              --payload release/ac-latest.json \
-              --baseline baseline/ac-latest.json
+            [ -s data/work/inputs.json ] || exit 0
+            python scripts/preserve_publish_baseline.py --candidate data/work/candidate.json --baseline baseline/current.json --cache crawl_state/hardware_cache.json --output release/ac-latest.json
+            python scripts/verify_publish_superset.py --baseline baseline/current.json --candidate release/ac-latest.json
+            python scripts/audit_pages_payload.py --payload release/ac-latest.json --baseline baseline/current.json
+            python scripts/analyze_single_source.py --payload release/ac-latest.json --previous baseline/current.json --output dist/single-source-report.json
+            python - <<'PY'
+            import json, subprocess
+            inputs = json.load(open("data/work/inputs.json"))
+            subprocess.run(["python", "scripts/analysis/merge_evidence_report.py", "--raw", *inputs, "--merged", "release/ac-latest.json", "--rejected", "data/work/rejected.json", "--output", "dist/merge-evidence-report.json"], check=True)
+            PY
+        - name: 清理代理环境
+          script: python scripts/setup_proxy_runtime.py --clear
         - name: 发布到docs
           script: |
+            [ -s data/work/inputs.json ] || exit 0
             set -e
             # prepare_pages_payload.py:29-56 会把 docs/data/latest.json / filter_conditions.json / manifest.json 写入 docs/
             python scripts/prepare_pages_payload.py \
@@ -645,11 +519,15 @@ main:
         - name: 推送数据到GitHub Release
           timeout: 25m
           script: |
+            [ -s data/work/inputs.json ] || exit 0
             set -e
+            newest=$(python scripts/download_verified_release.py --repo Fatty911/crawl_ac --no-legacy --print-tag)
+            test "$newest" = "$(cat /tmp/cnb-verified-baseline-assets/selected-release.txt)"
             python scripts/publish_github_release.py --site-dir docs --repo Fatty911/crawl_ac --workflow cnb-pages.yml
         - name: 发布到Cloudflare Pages
           image: node:22
           script: |
+            [ -s data/work/inputs.json ] || exit 0
             set -e
             if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
               echo "❌ 未注入 CLOUDFLARE_API_TOKEN：本流水线经 imports 引用 xuerui911-mirror/crawl-secrets env.yml，请检查该私仓。"
@@ -677,6 +555,7 @@ main:
             [ "$OK" = 1 ] || { echo "❌ wrangler 两次部署均失败"; exit 1; }
         - name: 发布到Codeberg Pages
           script: |
+            [ -s data/work/inputs.json ] || exit 0
             if [ -z "$CODEBERG_TOKEN" ]; then
               echo "未注入 CODEBERG_TOKEN：本流水线经 imports 引用 xuerui911-mirror/crawl-secrets env.yml，请检查该私仓。"
               exit 1
@@ -708,46 +587,6 @@ main:
             GIT_ASKPASS=/tmp/cb-askpass.sh git push -q --force "https://codeberg.org/xuerui911/crawl-ac.git" pages:pages
             rm -f /tmp/cb-askpass.sh
             rm -rf "$W"
-        - name: 线上验收-manifest回读
-          script: |
-            set -e
-            # 对齐 GitHub deploy-pages.yml:81-118 回读等值比较（CNB 原稿缺失）
-            python - <<'PY'
-            import json, time, urllib.request
-            with open('docs/data/manifest.json', encoding='utf-8') as f:
-                expected = json.load(f)
-            def poll(url, attempts, hard):
-                error = "not attempted"
-                for attempt in range(attempts):
-                    try:
-                        req = urllib.request.Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "pages-readback"})
-                        with urllib.request.urlopen(req, timeout=20) as r:
-                            actual = json.load(r)
-                        if actual == expected:
-                            print(f"线上验收通过: {url} rowCount={actual.get('rowCount')}")
-                            return None
-                        error = "deployed manifest != staged"
-                    except Exception as exc:
-                        error = repr(exc)[:200]
-                    time.sleep(10)
-                if hard:
-                    raise SystemExit(f"❌ {url} 验收失败: {error}")
-                print(f"⚠️ {url} 暂未就绪（Codeberg 自定义域待 DNS 生效后自动可见）: {error}")
-                return error
-            poll("https://ac2.jiucai.eu.org/data/manifest.json", 12, True)
-            poll("https://crawl-ac.pages.dev/data/manifest.json", 3, False)
-            poll("https://ac3.jiucai.eu.org/data/manifest.json", 2, False)
-            PY
-        - name: Pages线上验证
-          script: |
-            # 验收目标统一为本流水线实际发布站（原稿 ac2 无任何仓库证据；CF 项目名 crawl-ac → pages.dev 域，
-            # 且 pages_verify.py:22 默认 ac.jiucai.eu.org 属 GitHub Pages 旧链路域）；渲染级验证保持 GitHub 非阻断语义（pages-verify.yml:47-50）
-            export PAGES_VERIFY_URL=https://crawl-ac.pages.dev
-            pip install playwright >/dev/null 2>&1 || true
-            python -m playwright install chromium-headless-shell || echo "playwright 安装失败，跳过线上验证"
-            python scripts/pages_verify.py --output verify_report.json --expected-count 0 \
-              || echo "Pages 线上验证未通过（详见 verify_report.json）"
-
         - name: 回推增量状态
           script: |
             set -e
@@ -762,6 +601,14 @@ main:
               git commit -m "chore: 半月增量爬取+发布 [skip ci]"
               git push "https://${CNB_TOKEN_USER_NAME:-cnb}:${CNB_TOKEN}@cnb.cool/xuerui911-mirror/crawl_ac.git" HEAD:main
             fi
+        - name: 逐站校验发布文件与筛选行为
+          script: |
+            set -e
+            [ -s data/work/inputs.json ] || exit 0
+            status=0
+            python scripts/prepare_cnb_pages.py --site docs --verify-url https://ac2.jiucai.eu.org --verify-url https://crawl-ac.pages.dev --verify-url https://ac3.jiucai.eu.org --report readback.json || status=1
+            python scripts/pages_verify.py --site docs --url https://ac2.jiucai.eu.org --url https://crawl-ac.pages.dev --url https://ac3.jiucai.eu.org --output verify_report.json || status=1
+            exit "$status"
       failStages:
         - name: 清理代理
           script: python scripts/setup_proxy_runtime.py --clear 2>/dev/null || true

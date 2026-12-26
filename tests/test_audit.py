@@ -19,14 +19,20 @@ def _good_item(identity="kfr35gw/n8ha1iii-h", **overrides):
         "ac_type": "壁挂式",
         "inverter": True,
         "apf": 5.3,
-        "throttle_type": "电子膨胀阀",
-        "coil_rows": "双排",
+        "throttle_type": "未知",
+        "coil_rows": "未知",
         "atomic_source_names": ["PConline"],
         "source_count": 1,
         "source_urls": ["https://example.com/1"],
         "source_ranks": [{"source": "PConline", "rank": 1}],
     }
+    if identity.startswith("kfr72lw"):
+        item["model"] = "KFR-72LW/NhGh3B"
     item.update(overrides)
+    item["field_evidence"] = {
+        k: [{"value": item[k], "source": "PConline", "url": "https://example.com/1"}]
+        for k in ("ac_type", "apf", "inverter")
+    }
     return item
 
 

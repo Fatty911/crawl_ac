@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import os
-import random
 import time
 from pathlib import Path
 from typing import Any
@@ -60,6 +59,8 @@ class NodeRotator:
         self._consecutive_failures: dict[str, int] = {}
         self._stats: dict[str, dict[str, int]] = {}
         self._enabled = False
+        self.paused = False
+        self.active = ""
 
     # ── setup ──────────────────────────────────────────────
     def discover_nodes(self) -> list[str]:
@@ -97,18 +98,16 @@ class NodeRotator:
     def next_node(self) -> str:
         """Pick the next node, skipping the runtime blacklist.
 
-        If every node is blacklisted, clear the runtime blacklist to force a
-        full re-probe (preferred over failing the whole crawl).
+        Leave exhausted pools closed until the next run.
         """
-        if not self._nodes:
+        if self.paused or not self._nodes:
             return ""
         if self._index >= len(self._nodes):
             self._index = 0
         available = [n for n in self._nodes if n not in self._runtime_blacklist]
         if not available:
-            self._runtime_blacklist.clear()
-            self._consecutive_failures.clear()
-            available = list(self._nodes)
+            self.paused = True
+            return ""
         # Round-robin start, jittered so concurrent crawlers do not collide.
         node = available[self._index % len(available)]
         self._index = (self._index + 1) % len(self._nodes)
@@ -137,9 +136,71 @@ class NodeRotator:
     def rotate(self) -> str:
         """Pick and switch to the next node; returns the active node name."""
         node = self.next_node()
-        if node:
-            self.switch(node)
+        if not node or not self.switch(node):
+            self.paused = True
+            raise RuntimeError("proxy switch unavailable; stopping source")
+        self.active = node
         return node
+
+    def pause(self):
+        if not self.paused and self.active:
+            self.mark_failure(self.active, blocked=True)
+        self.paused = True
+
+    def observe(self, node, status):
+        if status in (401, 402, 403, 429, 451):
+            self.mark_failure(node, blocked=True)
+            self.paused = True
+        elif status >= 500:
+            self.mark_failure(node)
+        elif status < 400:
+            self.mark_success(node)
+
+    def bind_session(self, session, budget):
+        """Rotate every real request, redirects included. Retry only via the queue."""
+        rotator = self
+        proxy = required_proxy()
+
+        class RotatingAdapter(requests.adapters.HTTPAdapter):
+            def send(self, request, **options):
+                budget.timeout(25)
+                node = rotator.rotate()
+                options["timeout"] = budget.timeout(options.get("timeout") or 25)
+                options["proxies"] = {"http": proxy, "https": proxy}
+                try:
+                    response = super().send(request, **options)
+                except requests.RequestException:
+                    rotator.mark_failure(node)
+                    raise
+                rotator.observe(node, response.status_code)
+                return response
+
+        session.trust_env = False
+        for scheme in ("http://", "https://"):
+            session.mount(scheme, RotatingAdapter(max_retries=0))
+
+    def bind_browser(self, context, budget):
+        """Route browser traffic through the same required rotating runtime."""
+        active = {}
+
+        def intercept(route):
+            request = route.request
+            if budget.expired() or self.paused or request.resource_type in ("image", "media", "font"):
+                return route.abort()
+            try:
+                active[request] = self.rotate()
+            except RuntimeError:
+                return route.abort()
+            route.continue_()
+
+        def observe(response):
+            node = active.pop(response.request, None)
+            if node and response.request.resource_type in ("document", "fetch", "xhr"):
+                self.observe(node, response.status)
+
+        context.route("**/*", intercept)
+        context.on("response", observe)
+        context.on("requestfailed", lambda request: active.pop(request, None))
 
     # ── failure tracking ───────────────────────────────────
     def mark_success(self, node: str) -> None:
@@ -202,14 +263,20 @@ class NodeRotator:
         )
 
 
+def required_proxy(explicit=None):
+    proxy = "http://127.0.0.1:7890"
+    if (os.environ.get("PROXY_ENABLED") != "true" or (explicit and explicit != proxy)
+            or any(os.environ.get(name) != proxy for name in ("HTTP_PROXY", "HTTPS_PROXY"))):
+        raise RuntimeError("required subscription proxy is not configured")
+    return proxy
+
+
 def make_rotator() -> NodeRotator:
-    """Convenience factory used by crawlers; gracefully degrades to disabled."""
+    """All crawler entry points fail closed if the subscription runtime is absent."""
+    required_proxy()
     rotator = NodeRotator()
-    try:
-        rotator.discover_nodes()
-    except Exception as exc:  # pragma: no cover - defensive
-        print(f"node rotator discovery failed: {type(exc).__name__}: {exc}")
-        rotator._enabled = False
+    if not rotator.discover_nodes():
+        raise RuntimeError("no proxy nodes discovered")
     return rotator
 
 

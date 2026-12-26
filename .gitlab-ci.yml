@@ -3,8 +3,13 @@
 # CNB 工作流推送代码后自动部署 Pages
 pages:
   stage: deploy
+  image: python:3.12
   script:
-    - echo "Deploying pages from docs/"
+    - python scripts/download_verified_release.py --repo Fatty911/crawl_ac --no-legacy --dir verified
+    - python scripts/prepare_cnb_pages.py --archive verified/verified-site.zip --manifest verified/manifest.json --site previous --baseline-only
+    - python scripts/preserve_publish_baseline.py --rebuild --baseline previous/data/latest.json --cache crawl_state/hardware_cache.json --output baseline/ac-latest.json
+    - python scripts/audit_pages_payload.py --baseline previous/data/latest.json --payload baseline/ac-latest.json
+    - python scripts/prepare_pages_payload.py --input baseline/ac-latest.json --docs-dir docs
   artifacts:
     paths:
       - docs
@@ -12,6 +17,7 @@ pages:
   rules:
     - if: $CI_COMMIT_BRANCH == "main"
       changes:
+        - config/filter_conditions.json
         - docs/index.html
         - docs/app.js
         - docs/style.css

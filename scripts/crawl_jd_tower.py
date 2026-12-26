@@ -43,7 +43,7 @@ RANK_IDS = [687338, 3842154, 686932, 680925, 687754, 3842156, 1883785, 687312]
 STATE_DIR = "crawl_state/jd"
 
 MODEL_RE = re.compile(
-    r"(KFRD?|KFD?|KF)\s*[-－]?\s*(\d{2,3})\s*([A-Z]{1,6})?\s*/?\s*([0-9A-Za-zⅢⅣ()\-]{2,30})",
+    r"(KFRD?|KFD?|KF)\s*[-－]?\s*(\d{2,3})\s*([A-Z]{1,6})?\s*/?\s*([0-9A-Za-zⅢⅣ()@+_.\-]{2,80})",
     re.IGNORECASE)
 
 
@@ -113,6 +113,11 @@ def parse_title(item: dict[str, Any]) -> dict[str, Any]:
     title = item.get("title", "")
     model_m = MODEL_RE.search(title)
     item["model"] = model_m.group(0).upper().replace(" ", "") if model_m else title[:40]
+    sku = str(item["sku_id"])
+    if not re.fullmatch(r"[1-9]\d{9,14}", sku):
+        raise ValueError("invalid JD SKU")
+    item["source_product_id"] = sku
+    item["source_url"] = f"https://item.jd.com/{sku}.html"
     item["source"] = "JD"
     item["atomic_source_names"] = ["JD"]
     item["source_category"] = "JD tongtianta ranking"
@@ -125,18 +130,20 @@ def main() -> int:
     parser.add_argument("--output", required=True)
     parser.add_argument("--time-budget", type=int, default=0)
     parser.add_argument("--delay", type=float, default=2.0)
-    parser.add_argument("--min-records", type=int, default=10)
+    parser.add_argument("--min-records", type=int, default=50)
     parser.add_argument("--progress-dir", default=STATE_DIR)
     parser.add_argument("--rank-ids", default=None,
                         help="comma-separated rankId list (default: built-in)")
     args = parser.parse_args()
+    args.min_records = max(50, args.min_records)
 
     session = make_session()
     rotator = make_rotator()
     print(rotator.summary())
+    budget = Budget(args.time_budget)
+    rotator.bind_session(session, budget)
 
     rank_ids = [int(x) for x in (args.rank_ids or "").split(",") if x.strip()] or RANK_IDS
-    budget = Budget(args.time_budget)
     delay = human_delay(args.delay)
     all_items: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -144,24 +151,19 @@ def main() -> int:
     ok_boards = 0
 
     for rank_id in rank_ids:
-        if budget.expired():
+        if budget.expired() or rotator.paused:
             print("time budget expired, stop")
             break
         url = TOWER_URL.format(rank_id=rank_id)
         try:
-            if rotator and rotator.enabled:
-                node = rotator.rotate()
             html, final_url = get_html(session, url, encoding="utf-8", delay=delay)
-            if rotator and rotator.enabled and node:
-                rotator.mark_success(node)
         except Exception as exc:
-            if rotator and rotator.enabled and node:
-                rotator.mark_failure(node, blocked=True)
             print(f"rank {rank_id} failed: {type(exc).__name__}")
             blocked += 1
             continue
         text = str(html)
         if is_risk_page(text):
+            rotator.pause()
             print(f"rank {rank_id}: risk page (blocked), skip")
             blocked += 1
             continue
@@ -187,13 +189,13 @@ def main() -> int:
             __import__("datetime").timezone.utc).replace(microsecond=0).isoformat(),
         "items": all_items,
     }
+    if len(all_items) < args.min_records:
+        print(f"records {len(all_items)} < min {args.min_records} (may be all blocked)")
+        return 1
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     print(f"artifact written: {out} ({len(all_items)} items, boards ok={ok_boards}, blocked={blocked})")
-    if len(all_items) < args.min_records:
-        print(f"records {len(all_items)} < min {args.min_records} (may be all blocked)")
-        return 1
     return 0
 
 

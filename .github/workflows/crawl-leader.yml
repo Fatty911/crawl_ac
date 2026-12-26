@@ -35,9 +35,9 @@ jobs:
     outputs:
       status: ${{ steps.crawl.outputs.status }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@main
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@main
         with:
           python-version: "3.11"
 
@@ -61,14 +61,14 @@ jobs:
             --output data/raw/leader/latest.json \
             --time-budget 600 \
             --delay 0.8 \
-            --min-records 5
+            --min-records 50
           echo "status=success" >> "$GITHUB_OUTPUT"
           COUNT=$(python -c "import json; d=json.load(open('data/raw/leader/latest.json')); print(len(d.get('items', [])))")
           echo "count=$COUNT" >> "$GITHUB_OUTPUT"
 
       - name: Upload artifact
         if: steps.crawl.outputs.status == 'success'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@main
         with:
           name: leader-data-${{ github.run_id }}
           path: data/raw/leader/latest.json

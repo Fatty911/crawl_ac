@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_proxy_secret_is_not_printed_outside_github_actions(capsys):
     secret = "https://subscription.example.test/private-token"
 
-    with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": ""}, clear=False):
+    with mock.patch.object(os, "environ", {**os.environ, "GITHUB_ACTIONS": ""}):
         subscriptions, _ = setup_proxy_runtime.parse_proxy_secret(secret)
 
     assert subscriptions == [secret]
@@ -79,8 +79,8 @@ def test_required_proxy_missing_fails_closed_and_records_disabled_environment(
         str(github_env),
         "--require-proxy",
     ]
-    with mock.patch.object(sys, "argv", argv), mock.patch.dict(
-        os.environ, {"PROXY_SUBSCRIPTIONS": ""}, clear=False
+    with mock.patch.object(sys, "argv", argv), mock.patch.object(
+        os, "environ", {**os.environ, "PROXY_SUBSCRIPTIONS": ""}
     ):
         result = setup_proxy_runtime.main()
 
@@ -103,10 +103,9 @@ def test_successful_proxy_setup_exports_requests_environment(tmp_path):
     captured_urls = []
     with (
         mock.patch.object(sys, "argv", argv),
-        mock.patch.dict(
-            os.environ,
-            {"PROXY_SUBSCRIPTIONS": "https://subscription.example.test/token"},
-            clear=False,
+        mock.patch.object(
+            os, "environ",
+            {**os.environ, "PROXY_SUBSCRIPTIONS": "https://subscription.example.test/token"},
         ),
         mock.patch.object(
             setup_proxy_runtime,

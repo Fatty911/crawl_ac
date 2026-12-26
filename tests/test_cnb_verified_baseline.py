@@ -90,3 +90,19 @@ def test_empty_or_undersized_verified_baseline_fails_instead_of_using_old_data(t
     assert process.returncode != 0
     assert "verified baseline incomplete" in process.stderr
     assert not target.exists()
+
+
+def test_mirrors_are_checked_on_success_for_manual_and_scheduled_publications():
+    branches = yaml.safe_load((ROOT / ".cnb.yml").read_text(encoding="utf-8"))["main"]
+    for event in ("api_trigger", "crontab: 30 3 * * *"):
+        pipeline = branches[event][0]
+        stages = pipeline["stages"]
+        names = [stage["name"] for stage in stages]
+        title = "逐站校验发布文件与筛选行为"
+        assert title not in [stage["name"] for stage in pipeline.get("failStages", [])]
+        assert names.index(title) > names.index("发布到Codeberg Pages") > names.index("发布到Cloudflare Pages")
+        verify = stages[names.index(title)]["script"]
+        for host in ("ac2.jiucai.eu.org", "crawl-ac.pages.dev", "ac3.jiucai.eu.org"):
+            assert "--verify-url https://" + host in verify
+            assert "--url https://" + host in verify
+        assert 'exit "$status"' in verify

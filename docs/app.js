@@ -1,520 +1,619 @@
-/* 空调选购数据库 SPA 逻辑：多级排序（Excel 风格）/筛选/多源优先 */
 "use strict";
 
 const DATA_URL = "data/latest.json";
+const CONFIG_URL = "data/filter_conditions.json";
+const PAGE_SIZE = 50;
 const MAX_SORT_LEVELS = 4;
+const HARDWARE = ["throttle_type", "coil_rows"];
+const PINNED = ["title", "brand", "ac_type", "hp"];
+const OFFICIAL = {Gree: "gree.com.cn", Leader: "leader.com.cn", MideaMall: "midea.cn"};
+const HARD_GATES = ["ac_type", "inverter", "apf"];
+const UNKNOWN = "未知";
+const $ = id => document.getElementById(id);
+const collator = new Intl.Collator("zh-CN", {numeric: true});
+let config, labels, columnKeys, visible, rows = [], results = [], page = 1;
+let filters = {}, numericRanges = {}, search = "", preferSources = true;
+let sortLevels = [{key: "source_count", dir: "desc"}];
 
-const SORT_FIELDS = [
-  { key: "source_count", label: "数据来源数（多源优先）" },
-  { key: "apf", label: "APF 能效比" },
-  { key: "brand", label: "品牌" },
-  { key: "hp", label: "匹数" },
-  { key: "energy_grade", label: "能效等级" },
-  { key: "coil_rows", label: "铜管排数" },
-  { key: "throttle_type", label: "节流装置" },
-  { key: "air_flow", label: "循环风量" },
-  { key: "cooling_capacity", label: "制冷量" },
-  { key: "heating_capacity", label: "制热量" },
-  { key: "cooling_power", label: "制冷功率" },
-  { key: "heating_power", label: "制热功率" },
-  { key: "indoor_noise_max", label: "内机噪音（低优先）" },
-  { key: "outdoor_noise", label: "外机噪音（低优先）" },
-  { key: "price", label: "价格" },
-  { key: "launch_date", label: "上市时间" },
-];
-
-let rows = [];
-let filters = {};       // key -> Set(active values)
-let required = {};      // key -> required value
-let numericRanges = {}; // key -> {min?, max?}  (Excel 风格数值范围筛选)
-let sortLevels = [];    // [{key, dir}] 多级排序，最多 4 级
-const defaultSort = { key: "source_count", dir: "desc" };
-
-const NOISE_RE = /([\d.]+)\s*dB/i;
-
-function numValue(item, key) {
-  const v = item[key];
-  if (v === null || v === undefined || v === "") return null;
-  const n = parseFloat(String(v).replace(/[^\d.\-]/g, ""));
-  return Number.isFinite(n) ? n : null;
+function node(tag, text, cls) {
+  const el = document.createElement(tag);
+  if (text != null) el.textContent = text;
+  if (cls) el.className = cls;
+  return el;
 }
 
-function noiseMax(item) {
-  const raw = item.indoor_noise || item.indoor_noise_raw || "";
-  const parts = String(raw).match(/([\d.]+)/g);
-  if (!parts) return null;
-  return Math.max(...parts.map(Number));
+function button(text, action, cls, label) {
+  const el = node("button", text, cls);
+  if (label) el.setAttribute("aria-label", label);
+  el.addEventListener("click", action);
+  return el;
 }
 
-/* 按排序级别取数值；launch_date('2025-03') 转可比较数；
-   枚举字段（品牌/匹数/能效/铜管/节流）用领域顺序：匹数大+0.1 偏移、能效新一级最前、
-   铜管按排数、节流电子膨胀阀优先、品牌 localeCompare */
+function safeLink(raw) {
+  if (typeof raw !== "string" || !/^https?:\/\/[^/\s]/i.test(raw) || /[\s\\<>"'\u0000-\u001f]/.test(raw)) return "";
+  try {
+    const url = new URL(raw);
+    if (url.username || url.password || !url.hostname.includes(".") || url.pathname === "/" ||
+        (url.port && !["80", "443"].includes(url.port)) ||
+        /(^|\.)(localhost|local)\.?$|^\d+\.\d+\.\d+\.\d+$/i.test(url.hostname)) return "";
+    return url.href;
+  } catch { return ""; }
+}
+
+function addLink(parent, value, text) {
+  const href = safeLink(value);
+  if (!href) return;
+  const anchor = node("a", text || new URL(href).hostname + " ↗");
+  Object.assign(anchor, {href, target: "_blank", rel: "noopener noreferrer"});
+  parent.append(anchor);
+}
+
+function textOf(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return typeof value === "string" && value.trim() ? value.trim() : UNKNOWN;
+}
+
+function decimal(raw) {
+  const text = textOf(raw);
+  return /^\d+(?:\.\d+)?$/.test(text) && Number.isFinite(Number(text)) ? Number(text) : null;
+}
+
+// Configuration can add restrictions, but neither it nor user actions can lower the floors.
+function admitted(item) {
+  if (!item || item.inverter !== true || !["壁挂式", "立柜式"].includes(item.ac_type)) return false;
+  if ([...HARD_GATES, "brand", "model"].some(k => Object.hasOwn(item.conflicts || {}, k))) return false;
+  const apf = decimal(item.apf);
+  const floor = item.ac_type === "壁挂式" ? 5 : 4.2;
+  return apf !== null && apf >= Math.max(floor, config.apf_thresholds[item.ac_type].minimum) &&
+    config.required_conditions.every(({key, value}) =>
+      Array.isArray(value) ? value.includes(item[key]) : value === item[key]);
+}
+
+function preferred(item) {
+  const threshold = item.ac_type === "壁挂式" ? 5.3 : 4.5;
+  return decimal(item.apf) >= Math.max(threshold, config.apf_thresholds[item.ac_type].preferred);
+}
+
+function modelKey(value) {
+  return typeof value === "string" ? value.normalize("NFKC").toLowerCase().replace(/\s/g, "")
+    .replace(/^(kfr?d?)-/, "$1") : "";
+}
+
+function verifiedHardware(item, key) {
+  const fact = item.hardware_evidence?.[key];
+  if (!fact || !safeLink(fact.url) || fact.value !== item[key] || Object.hasOwn(item.conflicts || {}, key)) return null;
+  const model = modelKey(fact.model);
+  if (!model || ![item.model, item.identity_key].some(v => modelKey(v) === model)) return null;
+  const valid = key === "throttle_type" ? ["电子膨胀阀", "毛细管"].includes(fact.value)
+    : ["单排", "1.6排", "双排"].includes(fact.value);
+  return valid ? fact : null;
+}
+
+function officialReading(fact) {
+  if (!fact || !Object.hasOwn(OFFICIAL, fact.source) || !safeLink(fact.url) ||
+      fact.value == null || ["", UNKNOWN].includes(String(fact.value).trim())) return false;
+  const domain = OFFICIAL[fact.source], host = new URL(fact.url).hostname;
+  return host === domain || host.endsWith("." + domain);
+}
+
+function prepareRow(item) {
+  const row = {...item, hardware_evidence: {}};
+  for (const key of HARDWARE) {
+    const fact = verifiedHardware(item, key);
+    row[key] = fact?.value || UNKNOWN;
+    if (fact) row.hardware_evidence[key] = fact;
+  }
+  row.sources = [...new Set((item.atomic_source_names || []).map(textOf).filter(s => s !== UNKNOWN))];
+  row.source_count = row.sources.length;
+  row.source_urls = [...new Set((item.source_urls || []).map(safeLink).filter(Boolean))];
+  row.title = textOf(item.model || item.title || item.identity_key);
+  row.proof = ["暂无证据", "一项已核验", "两项已核验"][Object.keys(row.hardware_evidence).length];
+  row.review = Object.values(row.conflicts || {}).some(v => v?.length) ? "有差异待核" : "无待核差异";
+  row.official = Object.values(item.field_evidence || {}).some(facts =>
+    Array.isArray(facts) && facts.some(officialReading)) ? "含官网核验" : "无官网核验";
+  row.efficiency = preferred(row) ? "优选 APF" : "达标";
+  row.search = [item.identity_key, item.title, ...columnKeys.map(k => display(row, k))]
+    .join(" ").normalize("NFKC").toLowerCase();
+  return row;
+}
+
+function display(item, key) {
+  if (key === "sources") return item.sources.join("、") || UNKNOWN;
+  if (key === "inverter") return item.inverter === true ? "变频" : UNKNOWN;
+  return textOf(item[key]);
+}
+
+// Match the rated quantity and unit. Do not concatenate ranges, capacity and power.
 function levelValue(item, key) {
-  if (key === "indoor_noise_max") return noiseMax(item);
-  if (key === "launch_date") {
-    const m = String(item.launch_date || "").match(/(\d{4})(?:-(\d{2}))?/);
-    return m ? (m[1] + (m[2] || "00")) * 1 : null;
+  if (key === "launch_year") {
+    const year = textOf(item.launch_date).match(/^(\d{4})(?:-(?:0[1-9]|1[0-2]))?$/);
+    return year ? Number(year[1]) : null;
   }
+  if (key === "indoor_noise_max" || key === "outdoor_noise") {
+    const field = key === "indoor_noise_max" ? "indoor_noise" : key;
+    const raw = textOf(item[field] || item[field + "_raw"]).normalize("NFKC");
+    const parts = raw.replace(/dB(?:\(A\))?/gi, "").split(/[-~至、/—–]/).map(decimal);
+    return parts.includes(null) ? null : Math.max(...parts);
+  }
+  const value = textOf(item[key]);
+  if (value === UNKNOWN) return null;
   if (key === "hp") {
-    const v = String(item.hp || "");
-    const m = v.match(/(\d+(?:\.\d+)?)/);
-    if (!m) return null;
-    let n = parseFloat(m[1]);
-    if (v.startsWith("大")) n += 0.1;
-    if (v.startsWith("小")) n -= 0.1;
-    return n;
+    const match = value.match(/^([大小]?)(\d+(?:\.\d+)?)匹$/);
+    return match ? +match[2] + (match[1] === "大" ? 0.1 : match[1] === "小" ? -0.1 : 0) : null;
   }
-  if (key === "energy_grade") {
-    const order = { "新一级": 0.5, "1级": 1, "2级": 2, "3级": 3 };
-    const v = String(item.energy_grade || "");
-    return order[v] !== undefined ? order[v] : (v ? 999 : null);
+  if (key === "energy_grade") return value === "新一级" ? 0 : decimal(value.replace(/级$/, ""));
+  if (key === "coil_rows") return value === "双排" ? 2 : value === "单排" ? 1 : decimal(value.replace(/排$/, ""));
+  if (key === "throttle_type") return value === "电子膨胀阀" ? 2 : value === "毛细管" ? 1 : null;
+  if (key === "launch_date") return /^\d{4}(-\d{2})?$/.test(value) ? value : null;
+  if (["brand", "ac_type", "title", "refrigerant"].includes(key)) return value;
+  if (key === "price") return decimal(value.replace(/^[¥￥]\s*/, "").replace(/元$/, ""));
+  if (key === "air_flow") return decimal(value.replace(/m[³3]\/h$/i, ""));
+  if (/_(power|capacity)$/.test(key)) {
+    const match = value.match(/^(\d+(?:\.\d+)?)\s*(k?W)?$/i);
+    return match ? +match[1] * (/kw/i.test(match[2]) ? 1000 : 1) : null;
   }
-  if (key === "coil_rows") {
-    const v = String(item.coil_rows || "");
-    const m = v.match(/([\d.]+)/);
-    if (v.includes("双")) return 2;
-    if (v.includes("单")) return 1;
-    return m ? parseFloat(m[1]) : (v ? 999 : null);
-  }
-  if (key === "throttle_type") {
-    const order = { "电子膨胀阀": 2, "毛细管": 1 };
-    const v = String(item.throttle_type || "");
-    return order[v] !== undefined ? order[v] : (v ? 999 : null);
-  }
-  if (key === "brand") return String(item.brand || "");
-  return numValue(item, key);
+  return decimal(value);
 }
 
-/* Excel 风格多级排序：按 sortLevels 依次比较，前级相同才比后级 */
+function compareLevel(a, b, key, dir) {
+  const x = levelValue(a, key), y = levelValue(b, key);
+  if (x === null || y === null) return Number(x === null) - Number(y === null);
+  const diff = typeof x === "number" ? x - y : collator.compare(x, y);
+  return dir === "desc" ? -diff : diff;
+}
+
 function compareRows(a, b) {
-  const aCount = numValue(a, "source_count") || 0;
-  const bCount = numValue(b, "source_count") || 0;
-  // 隐式多源优先：默认任何排序下多源在前；仅当第一级显式为 source_count 时尊重方向
-  const firstIsSourceCount = sortLevels.length > 0 && sortLevels[0].key === "source_count";
-  if (!firstIsSourceCount && bCount !== aCount) return bCount - aCount;
-  for (const level of sortLevels) {
-    const av = levelValue(a, level.key);
-    const bv = levelValue(b, level.key);
-    if (av === null && bv === null) continue;
-    if (av === null) return level.dir === "desc" ? 1 : -1; // 空值排最后
-    if (bv === null) return level.dir === "desc" ? -1 : 1;
-    if (typeof av === "string" || typeof bv === "string") {
-      const cmp = String(av).localeCompare(String(bv), "zh");
-      if (cmp !== 0) return level.dir === "desc" ? -cmp : cmp;
-      continue;
-    }
-    const cmp = av - bv;
-    if (cmp !== 0) return level.dir === "desc" ? -cmp : cmp;
+  if (preferSources && sortLevels[0]?.key !== "source_count") {
+    const diff = compareLevel(a, b, "source_count", "desc");
+    if (diff) return diff;
   }
-  return String(a.identity_key || "").localeCompare(String(b.identity_key || ""));
+  for (const {key, dir} of sortLevels) {
+    const diff = compareLevel(a, b, key, dir);
+    if (diff) return diff;
+  }
+  return collator.compare(a.identity_key, b.identity_key);
+}
+
+function valuesFor(item, key) {
+  return key === "sources" ? item.sources : [display(item, key)];
+}
+
+function isSet(value) {
+  return value != null && value !== "";
+}
+
+function activeRanges() {
+  return Object.entries(numericRanges).filter(([, r]) => isSet(r.min) || isSet(r.max) || isSet(r.exact));
+}
+
+function fitsRoom(area, size) {
+  const match = textOf(area).normalize("NFKC").replace(/\s/g, "")
+    .match(/^(\d+(?:\.\d+)?)(?:m2|平方米|平米)?[-~至–—](\d+(?:\.\d+)?)(?:m2|平方米|平米)$/i);
+  return !!match && Number(match[1]) > 0 && Number(match[1]) <= size && size <= Number(match[2]);
 }
 
 function applyFilters() {
-  return rows.filter((item) => {
-    for (const [key, values] of Object.entries(filters)) {
-      const itemValue = item[key];
-      if (!values.has(String(itemValue === null || itemValue === undefined ? "未知" : itemValue))) {
-        return false;
-      }
-    }
-    for (const [key, value] of Object.entries(required)) {
-      const itemValue = item[key];
-      if (Array.isArray(value)) {
-        if (!value.includes(itemValue)) return false;
-      } else if (itemValue !== value) {
-        return false;
-      }
-    }
-    // Excel 风格数值范围筛选
-    for (const [key, range] of Object.entries(numericRanges)) {
-      const v = key === "indoor_noise_max" ? noiseMax(item) : numValue(item, key);
-      if (v === null) return false; // 无值不满足范围
-      if (range.min !== undefined && range.min !== "" && v < Number(range.min)) return false;
-      if (range.max !== undefined && range.max !== "" && v > Number(range.max)) return false;
-    }
-    return true;
+  const words = search.normalize("NFKC").toLowerCase().split(/\s+/).filter(Boolean);
+  const ranges = activeRanges();
+  return rows.filter(item =>
+    words.every(word => item.search.includes(word)) &&
+    Object.entries(filters).every(([key, chosen]) =>
+      !chosen.size || valuesFor(item, key).some(v => chosen.has(v))) &&
+    ranges.every(([key, range]) => {
+      if (key === "area") return fitsRoom(item.area, Number(range.exact));
+      const value = levelValue(item, key);
+      return value !== null && (!isSet(range.min) || value >= Number(range.min)) &&
+        (!isSet(range.max) || value <= Number(range.max));
+    }));
+}
+
+function options(group) {
+  if (group.options) return group.options;
+  const values = [...new Set(rows.flatMap(r => valuesFor(r, group.key)))];
+  if (values.length === 1 && values[0] === UNKNOWN && !HARDWARE.includes(group.key)) return [];
+  return values.sort((a, b) => {
+    if (a === UNKNOWN || b === UNKNOWN) return Number(a === UNKNOWN) - Number(b === UNKNOWN);
+    const key = group.key;
+    const dir = HARDWARE.includes(key) ? "desc" : "asc";
+    return compareLevel({[key]: a}, {[key]: b}, key, dir) || collator.compare(a, b);
   });
-}
-
-/* ── UI 渲染 ─────────────────────────────────────────── */
-
-function renderSortLevels() {
-  const container = document.getElementById("sort-levels");
-  if (!container) return;
-  container.innerHTML = "";
-  sortLevels.forEach((level, idx) => {
-    const row = document.createElement("div");
-    row.className = "sort-level";
-    const order = document.createElement("span");
-    order.className = "sort-level-order";
-    order.textContent = "关键字 " + (idx + 1);
-    const fieldSel = document.createElement("select");
-    SORT_FIELDS.forEach((f) => {
-      const opt = document.createElement("option");
-      opt.value = f.key;
-      opt.textContent = f.label;
-      if (f.key === level.key) opt.selected = true;
-      fieldSel.appendChild(opt);
-    });
-    fieldSel.addEventListener("change", () => {
-      sortLevels[idx].key = fieldSel.value;
-      renderTable();
-    });
-    const dirSel = document.createElement("select");
-    ["desc", "asc"].forEach((d) => {
-      const opt = document.createElement("option");
-      opt.value = d;
-      opt.textContent = d === "desc" ? "降序" : "升序";
-      if (d === level.dir) opt.selected = true;
-      dirSel.appendChild(opt);
-    });
-    dirSel.addEventListener("change", () => {
-      sortLevels[idx].dir = dirSel.value;
-      renderTable();
-    });
-    const removeBtn = document.createElement("button");
-    removeBtn.className = "sort-level-remove";
-    removeBtn.textContent = "×";
-    removeBtn.addEventListener("click", () => {
-      sortLevels.splice(idx, 1);
-      renderSortLevels();
-      renderTable();
-    });
-    row.appendChild(order);
-    row.appendChild(fieldSel);
-    row.appendChild(dirSel);
-    row.appendChild(removeBtn);
-    container.appendChild(row);
-  });
-  const addBtn = document.getElementById("add-sort-level");
-  if (addBtn) addBtn.style.display = sortLevels.length >= MAX_SORT_LEVELS ? "none" : "inline-block";
-}
-
-function addSortLevel() {
-  if (sortLevels.length >= MAX_SORT_LEVELS) return;
-  // 下一级默认选未使用的字段
-  const used = new Set(sortLevels.map((l) => l.key));
-  const next = SORT_FIELDS.find((f) => !used.has(f.key)) || SORT_FIELDS[0];
-  sortLevels.push({ key: next.key, dir: "desc" });
-  renderSortLevels();
-  renderTable();
-}
-
-function renderNumericRanges() {
-  const container = document.getElementById("numeric-ranges");
-  if (!container) return;
-  container.innerHTML = "";
-  const rangeDefs = [
-    { key: "apf", label: "APF", min: true, max: false, placeholder: "≥" },
-    { key: "air_flow", label: "循环风量", min: true, max: false, placeholder: "≥" },
-    { key: "indoor_noise_max", label: "内机噪音", min: false, max: true, placeholder: "≤" },
-    { key: "outdoor_noise", label: "外机噪音", min: false, max: true, placeholder: "≤" },
-    { key: "price", label: "价格(¥)", min: true, max: true, placeholder: "" },
-    { key: "cooling_capacity", label: "制冷量", min: true, max: false, placeholder: "≥" },
-  ];
-  for (const def of rangeDefs) {
-    const group = document.createElement("div");
-    group.className = "filter-group range-group";
-    const label = document.createElement("label");
-    label.textContent = def.label;
-    group.appendChild(label);
-    const opts = document.createElement("div");
-    opts.className = "options";
-    const range = numericRanges[def.key] || (numericRanges[def.key] = {});
-    if (def.min) {
-      const input = document.createElement("input");
-      input.type = "number";
-      input.className = "range-input";
-      input.placeholder = (def.placeholder || "") + "最小值";
-      input.value = range.min !== undefined ? range.min : "";
-      input.addEventListener("input", () => {
-        range.min = input.value;
-        renderTable();
-      });
-      opts.appendChild(input);
-    }
-    if (def.max) {
-      const input = document.createElement("input");
-      input.type = "number";
-      input.className = "range-input";
-      input.placeholder = (def.placeholder || "") + "最大值";
-      input.value = range.max !== undefined ? range.max : "";
-      input.addEventListener("input", () => {
-        range.max = input.value;
-        renderTable();
-      });
-      opts.appendChild(input);
-    }
-    const clear = document.createElement("button");
-    clear.className = "range-clear";
-    clear.textContent = "清";
-    clear.addEventListener("click", () => {
-      numericRanges[def.key] = {};
-      renderNumericRanges();
-      renderTable();
-    });
-    opts.appendChild(clear);
-    group.appendChild(opts);
-    container.appendChild(group);
-  }
-}
-
-function sortFilterValues(key, values) {
-  if (key === "hp") {
-    // 匹数按数值序：1匹 < 大1匹 < 1.5匹 < 2匹 < 3匹（大+0.1 / 小-0.1 偏移）
-    const keyOf = (v) => {
-      const m = String(v).match(/(\d+(?:\.\d+)?)/);
-      if (!m) return 999;
-      let n = parseFloat(m[1]);
-      if (String(v).startsWith("大")) n += 0.1;
-      if (String(v).startsWith("小")) n -= 0.1;
-      return n;
-    };
-    return [...values].sort((x, y) => keyOf(x) - keyOf(y) ||
-      String(x).localeCompare(String(y), "zh"));
-  }
-  if (key === "energy_grade") {
-    // 能效等级：新一级放最前，其余按数值（1级<2级<3级）
-    const keyOf = (v) => {
-      if (v === "新一级") return 0.5;
-      const m = String(v).match(/(\d+)/);
-      return m ? parseFloat(m[1]) : 999;
-    };
-    return [...values].sort((x, y) => keyOf(x) - keyOf(y));
-  }
-  return [...values].sort((x, y) => String(x).localeCompare(String(y), "zh"));
 }
 
 function renderFilters() {
-  const bar = document.getElementById("filter-bar");
-  if (!bar) return;
-  bar.innerHTML = "";
-  const groups = [
-    { key: "brand", label: "品牌", multi: true },
-    { key: "ac_type", label: "类型", multi: false },
-    { key: "hp", label: "匹数", multi: true },
-    { key: "energy_grade", label: "能效等级", multi: true },
-    { key: "throttle_type", label: "节流装置", multi: false },
-    { key: "coil_rows", label: "铜管排数", multi: false },
-    { key: "refrigerant", label: "制冷剂", multi: true },
-  ];
-  for (const group of groups) {
-    const values = [...new Set(rows.map((r) => r[group.key]).filter((v) => v !== null && v !== undefined && v !== ""))];
-    if (!values.length) continue;
-    const ordered = sortFilterValues(group.key, values);
-    const div = document.createElement("div");
-    div.className = "filter-group";
-    const label = document.createElement("label");
-    label.textContent = group.label;
-    div.appendChild(label);
-    const opts = document.createElement("div");
-    opts.className = "options";
-    const current = filters[group.key] || new Set();
-    for (const value of ordered) {
-      const chip = document.createElement("span");
-      // 选中态差异显示：已选中的项加 active class（浅色背景高亮）
-      const isActive = current.has(String(value));
-      chip.className = "chip" + (isActive ? " active" : "");
-      chip.textContent = value;
-      chip.dataset.key = group.key;
-      chip.dataset.value = value;
-      chip.addEventListener("click", () => {
-        const cur = filters[group.key] || new Set();
-        if (cur.has(String(value))) cur.delete(String(value));
+  $("filter-bar").replaceChildren();
+  $("common-bar").replaceChildren();
+  for (const group of config.filter_groups) {
+    const choices = options(group);
+    if (!choices.length) continue;
+    const {key, label} = group;
+    const box = node("div", null, "filter-group");
+    const chips = node("div", null, "options");
+    for (const value of choices) {
+      const active = !!filters[key]?.has(value);
+      const chip = button(value, () => {
+        const selected = filters[key] || new Set();
+        if (selected.has(value)) selected.delete(value);
         else {
-          if (!group.multi) cur.clear();
-          cur.add(String(value));
+          if (!group.multi) selected.clear();
+          selected.add(value);
         }
-        filters[group.key] = cur;
-        renderAll();
-      });
-      opts.appendChild(chip);
+        if (selected.size) filters[key] = selected;
+        else delete filters[key];
+        for (const sibling of chips.children) {
+          const on = selected.has(sibling.dataset.value);
+          sibling.className = on ? "chip active" : "chip";
+          sibling.setAttribute("aria-pressed", String(on));
+        }
+        renderTable();
+      }, active ? "chip active" : "chip");
+      Object.assign(chip.dataset, {key, value});
+      chip.setAttribute("aria-pressed", String(active));
+      chips.append(chip);
     }
-    div.appendChild(opts);
-    bar.appendChild(div);
+    box.append(node("strong", label), chips);
+    $(group.scope === "preference" ? "filter-bar" : "common-bar").append(box);
   }
 }
 
-function renderTable() {
-  const filtered = applyFilters().sort(compareRows);
-  const thead = document.getElementById("table-head");
-  const tbody = document.getElementById("table-body");
-  if (!thead || !tbody) return;
-  const columns = [
-    { key: "title", label: "型号" },
-    { key: "brand", label: "品牌" },
-    { key: "ac_type", label: "类型" },
-    { key: "hp", label: "匹数" },
-    { key: "cooling_capacity", label: "制冷量(W)" },
-    { key: "heating_capacity", label: "制热量(W)" },
-    { key: "air_flow", label: "循环风量" },
-    { key: "apf", label: "APF" },
-    { key: "energy_grade", label: "能效" },
-    { key: "indoor_noise", label: "内机噪音" },
-    { key: "throttle_type", label: "节流装置" },
-    { key: "coil_rows", label: "铜管排数" },
-    { key: "refrigerant", label: "制冷剂" },
-    { key: "price", label: "价格(¥)" },
-    { key: "launch_date", label: "上市" },
-    { key: "sources", label: "数据来源" },
-  ];
-  thead.innerHTML = columns.map((c) => `<th data-key="${c.key}">${c.label}</th>`).join("");
-  thead.querySelectorAll("th").forEach((th) => {
-    th.addEventListener("click", () => {
-      const key = th.dataset.key;
-      if (key === "sources") return;
-      // 点击表头：作为第一关键字（同 key 则翻转方向）
-      if (sortLevels.length > 0 && sortLevels[0].key === key) {
-        sortLevels[0].dir = sortLevels[0].dir === "desc" ? "asc" : "desc";
-      } else {
-        sortLevels = [{ key, dir: "desc" }];
-      }
-      renderSortLevels();
+function renderNumericRanges() {
+  const panel = $("numeric-ranges");
+  panel.replaceChildren();
+  for (const range of config.ranges) {
+    const {key, label} = range;
+    const group = node("div", null, "range-group");
+    const inputs = node("div", null, "options");
+    for (const bound of ["min", "max", "exact"]) {
+      if (!range[bound]) continue;
+      const input = node("input");
+      const placeholder = bound === "exact" ? "实际面积" : bound === "min" ? "最小值" : "最大值";
+      Object.assign(input, {type: "number", step: "any", min: "0", placeholder,
+        id: key + "-" + bound, value: numericRanges[key]?.[bound] ?? ""});
+      input.setAttribute("aria-label", label + placeholder);
+      input.addEventListener("input", () => {
+        const next = {...numericRanges[key], [bound]: input.value};
+        if (isSet(next.min) || isSet(next.max) || isSet(next.exact)) numericRanges[key] = next;
+        else delete numericRanges[key];
+        renderTable();
+      });
+      inputs.append(input);
+    }
+    inputs.append(button("×", () => {
+      delete numericRanges[key];
+      renderNumericRanges();
       renderTable();
-    });
-  });
-  if (!filtered.length) {
-    tbody.innerHTML = '<tr><td colspan="' + columns.length + '" class="unknown">无匹配机型</td></tr>';
-  } else {
-    tbody.innerHTML = filtered.map((item) => {
-      const sources = (item.atomic_source_names || []).map((s) => `<span class="source-tag">${s}</span>`).join("");
-      return "<tr>" + columns.map((c) => {
-        let value = item[c.key];
-        let cls = "";
-        if (c.key === "sources") return `<td>${sources}</td>`;
-        if (c.key === "title") {
-          value = `${item.brand || ""}${item.model || ""}`;
-        }
-        if (c.key === "throttle_type") {
-          cls = value === "电子膨胀阀" ? "good" : value === "毛细管" ? "warn" : "unknown";
-        } else if (c.key === "coil_rows") {
-          cls = value === "双排" || value === "1.6排" ? "good" : value === "单排" ? "warn" : "unknown";
-        } else if (c.key === "inverter") {
-          cls = value === true ? "good" : "bad";
-        }
-        if (value === null || value === undefined || value === "") {
-          value = "未知";
-          cls = "unknown";
-        }
-        return `<td class="${cls}">${String(value)}</td>`;
-      }).join("") + "</tr>";
-    }).join("");
+    }, "remove", "清除" + label));
+    group.append(node("strong", label), inputs);
+    panel.append(group);
   }
-  const countEl = document.getElementById("result-count");
-  if (countEl) countEl.textContent = `${filtered.length} / ${rows.length} 款`;
-  rebuildStickyHeader();
 }
 
-function renderAll() {
+function resetScope(scope, defaults) {
+  const groups = config.filter_groups.filter(g => !scope || (g.scope || "common") === scope);
+  for (const group of groups) {
+    delete filters[group.key];
+    if (defaults) {
+      const pref = config.default_conditions.find(c => c.key === group.key);
+      if (pref && rows.some(r => valuesFor(r, group.key).includes(pref.value))) {
+        filters[group.key] = new Set([pref.value]);
+      }
+    }
+  }
+  if (!scope || scope === "common") numericRanges = {};
+  if (!scope) search = $("global-search").value = "";
   renderFilters();
   renderNumericRanges();
   renderTable();
 }
 
-/* 固定表头：自然高度布局下 CSS sticky 无效（.table-wrap 是横向滚动容器），
-   用克隆 thead 的 fixed 层——页面竖向滚动表头出视口时钉在顶部，横向跟随 wrap 滚动。 */
-let stickyHeaderSynced = false;
-function setupStickyHeader() {
-  const wrap = document.querySelector(".table-wrap");
-  const table = document.getElementById("data-table");
-  if (!wrap || !table || stickyHeaderSynced) return;
-  stickyHeaderSynced = true;
-  let clone = document.getElementById("sticky-header");
-  if (!clone) {
-    clone = document.createElement("div");
-    clone.id = "sticky-header";
-    document.body.appendChild(clone);
+function renderActive() {
+  const bar = $("active-filters");
+  bar.replaceChildren();
+  let common = 0;
+  function active(text, clear) {
+    bar.append(button(text + " ×", () => { clear(); renderTable(); }, "tag", "取消" + text));
   }
-  const thead = table.querySelector("thead");
-
-  function sync(forceRebuild) {
-    const wrapRect = wrap.getBoundingClientRect();
-    const tableTop = table.getBoundingClientRect().top;
-    const show = tableTop < 0 && wrapRect.bottom > 60;
-    if (!show) { clone.style.display = "none"; return; }
-    if (!clone.firstChild || forceRebuild) {
-      clone.innerHTML = "";
-      const t = document.createElement("table");
-      t.innerHTML = thead.innerHTML;
-      clone.appendChild(t);
-      t.addEventListener("click", (e) => {
-        const th = e.target.closest("th");
-        if (th && th.dataset.key && th.dataset.key !== "sources") {
-          const key = th.dataset.key;
-          if (sortLevels.length > 0 && sortLevels[0].key === key) {
-            sortLevels[0].dir = sortLevels[0].dir === "desc" ? "asc" : "desc";
-          } else {
-            sortLevels = [{ key, dir: "desc" }];
-          }
-          renderTable();
-        }
+  if (search.trim()) active(search.trim(), () => { search = $("global-search").value = ""; });
+  for (const group of config.filter_groups) {
+    for (const value of filters[group.key] || []) {
+      if (group.scope !== "preference") common++;
+      active(group.label + " " + value, () => {
+        filters[group.key].delete(value);
+        if (!filters[group.key].size) delete filters[group.key];
+        renderFilters();
       });
     }
-    clone.style.display = "block";
-    clone.style.left = wrapRect.left + "px";
-    clone.style.transform = "translateX(" + (-wrap.scrollLeft) + "px)";
-    const srcCols = thead.querySelectorAll("th");
-    const dstCols = clone.querySelectorAll("th");
-    srcCols.forEach((th, i) => {
-      if (dstCols[i]) dstCols[i].style.width = th.getBoundingClientRect().width + "px";
+  }
+  for (const [key, {min, max, exact}] of activeRanges()) {
+    common++;
+    const label = config.ranges.find(r => r.key === key).label;
+    const bounds = isSet(exact) ? " " + exact : (isSet(min) ? " ≥ " + min : "") + (isSet(max) ? " ≤ " + max : "");
+    active(label + bounds, () => {
+      delete numericRanges[key];
+      renderNumericRanges();
     });
   }
-  window.addEventListener("scroll", () => sync(false), { passive: true });
-  wrap.addEventListener("scroll", () => sync(false));
-  window.addEventListener("resize", () => sync(false));
-  sync(false);
-}
-function rebuildStickyHeader() {
-  const clone = document.getElementById("sticky-header");
-  if (clone) clone.innerHTML = "";
-  const wrap = document.querySelector(".table-wrap");
-  if (wrap) wrap.dispatchEvent(new Event("scroll"));
+  if (!bar.children.length) bar.append(node("span", "全部合格机型", "hint"));
+  $("common-count").textContent = common ? "已选 " + common : "";
 }
 
-/* 浮动横向滚动条同步：inner 宽度=表格滚动宽度；拖动/滚轮双向同步 scrollLeft。
-   表格自然高度（页面竖向滚动），滚动条 hover 浮现并 sticky 钉在视口底部。 */
-function syncTableScrollbar() {
-  const wrap = document.querySelector(".table-wrap");
-  const bar = document.getElementById("table-scrollbar");
-  if (!wrap || !bar) return;
-  const inner = bar.querySelector(".table-scrollbar-inner");
-  if (inner) inner.style.width = Math.max(wrap.scrollWidth, wrap.clientWidth + 1) + "px";
-  bar.scrollLeft = wrap.scrollLeft;
+function select(options, value, label, update) {
+  const sel = node("select");
+  sel.setAttribute("aria-label", label);
+  for (const option of options) {
+    const el = node("option", option.label);
+    el.value = option.key;
+    sel.append(el);
+  }
+  sel.value = value;
+  sel.addEventListener("change", () => { update(sel.value); renderSortLevels(); renderTable(); });
+  return sel;
 }
-if (typeof window !== "undefined") {
-  document.addEventListener("DOMContentLoaded", () => {
-    const wrap = document.querySelector(".table-wrap");
-    const bar = document.getElementById("table-scrollbar");
-    if (wrap && bar) {
-      wrap.addEventListener("scroll", () => { bar.scrollLeft = wrap.scrollLeft; });
-      bar.addEventListener("scroll", () => { wrap.scrollLeft = bar.scrollLeft; });
-      // 点击滚动条跳转（track 点击/拖动增强——原生 thumb 拖动在部分环境不可靠）
-      bar.addEventListener("click", (e) => {
-        const rect = bar.getBoundingClientRect();
-        const ratio = (e.clientX - rect.left) / rect.width;
-        bar.scrollLeft = ratio * (bar.scrollWidth - bar.clientWidth);
-      });
+
+function renderSortLevels() {
+  const list = $("sort-levels");
+  list.replaceChildren();
+  sortLevels.forEach((level, i) => {
+    const label = "第 " + (i + 1) + " 关键字";
+    const line = node("div", null, "sort-level");
+    const fields = config.sort_fields.filter(f => !sortLevels.some(l => l !== level && l.key === f.key));
+    const dirs = [{key: "asc", label: "升序"}, {key: "desc", label: "降序"}];
+    line.append(node("b", i + 1),
+      select(fields, level.key, label, v => { level.key = v; }),
+      select(dirs, level.dir, label + "方向", v => { level.dir = v; }),
+      button("×", () => { sortLevels.splice(i, 1); renderSortLevels(); renderTable(); }, "remove", "移除" + label));
+    list.append(line);
+  });
+  $("add-sort-level").hidden = sortLevels.length >= MAX_SORT_LEVELS;
+}
+
+function selectedColumns() {
+  const aliases = {indoor_noise_max: "indoor_noise", efficiency: "apf", launch_year: "launch_date"};
+  const active = [...Object.keys(filters).filter(k => filters[k].size), ...activeRanges().map(([key]) => key)];
+  const promoted = active.map(key => aliases[key] || key);
+  const fixed = new Set([...PINNED, ...promoted, ...HARDWARE]);
+  const order = [...new Set([...PINNED, ...promoted, ...columnKeys, ...HARDWARE])];
+  const shown = order.filter(key => fixed.has(key) || (visible.has(key) &&
+    (!results.length || results.some(row => display(row, key) !== UNKNOWN))));
+  return {fixed, shown};
+}
+
+function renderColumns(fixed, shown) {
+  const panel = $("column-options");
+  panel.replaceChildren();
+  for (const key of columnKeys) {
+    const label = node("label", null, "check");
+    const box = node("input");
+    Object.assign(box, {type: "checkbox", value: key, checked: shown.includes(key),
+      disabled: fixed.has(key) || (visible.has(key) && !shown.includes(key))});
+    box.addEventListener("change", () => {
+      if (box.checked) visible.add(key);
+      else visible.delete(key);
+      renderTable(page);
+    });
+    label.append(box, node("span", labels[key]));
+    panel.append(label);
+  }
+}
+
+function sortBy(key) {
+  const dir = sortLevels[0]?.key === key ? (sortLevels[0].dir === "asc" ? "desc" : "asc") : "asc";
+  sortLevels = [{key, dir}];
+  renderSortLevels();
+  renderTable();
+}
+
+function tableHead(keys) {
+  const head = $("table-head");
+  head.replaceChildren();
+  for (const key of keys) {
+    const sortKey = key === "indoor_noise" ? "indoor_noise_max" : key;
+    const td = node("th");
+    td.dataset.key = key;
+    td.scope = "col";
+    if (config.sort_fields.some(field => field.key === sortKey)) {
+      const level = sortLevels.find(l => l.key === sortKey);
+      const suffix = level ? (level.dir === "asc" ? " ↑" : " ↓") : "";
+      const control = node("button", labels[key] + suffix);
+      td.append(control);
+      if (level === sortLevels[0] && level) td.setAttribute("aria-sort", level.dir === "asc" ? "ascending" : "descending");
+      td.addEventListener("click", () => sortBy(sortKey));
+    } else td.textContent = labels[key];
+    head.append(td);
+  }
+}
+
+function evidence(item) {
+  $("evidence-title").textContent = display(item, "brand") + " · " + item.title;
+  const body = $("evidence-body");
+  body.replaceChildren();
+  const urls = node("div", null, "links");
+  item.source_urls.forEach(url => addLink(urls, url));
+  body.append(node("p", "独立来源 " + item.source_count + " · " + display(item, "sources")), urls);
+  const keys = new Set([...HARD_GATES, ...HARDWARE, ...Object.keys(item.conflicts || {}),
+    ...Object.keys(item.field_evidence || {})]);
+  for (const key of keys) {
+    const box = node("section");
+    const label = Object.hasOwn(labels, key) ? labels[key] : key;
+    const different = item.conflicts?.[key];
+    const hardware = HARDWARE.includes(key);
+    box.append(node("h3", label + "　" + display(item, key)));
+    if (different?.length) box.append(node("p", "来源差异待核 · " + different.map(textOf).join(" / "), "warn"));
+    const fact = item.hardware_evidence[key];
+    let facts = item.field_evidence?.[key] || [];
+    if (hardware) {
+      facts = facts.filter(f => safeLink(f.url) &&
+        [item.model, item.identity_key].some(v => modelKey(v) && modelKey(v) === modelKey(f.model)));
+      if (fact && !facts.some(f => f.url === fact.url && f.value === fact.value)) facts = [fact, ...facts];
     }
-  });
+    if (!facts?.length) box.append(node("p", "暂无可核验的分项证据", "hint"));
+    else for (const entry of facts) {
+      const line = node("p");
+      const info = [entry.source, entry.model, entry.raw ?? entry.value, entry.checked_at]
+        .filter(isSet).map(String);
+      line.textContent = (officialReading(entry) ? "官网核验 · " : "") + info.join(" · ");
+      addLink(line, entry.url, " 查看原文 ↗");
+      box.append(line);
+    }
+    body.append(box);
+  }
+  $("evidence-dialog").showModal();
 }
 
-fetch(DATA_URL)
-  .then((r) => { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
-  .then((data) => {
-    rows = Array.isArray(data.items) ? data.items : [];
-    required = { inverter: true, ac_type: ["壁挂式", "立柜式"] };
-    filters = { throttle_type: new Set(["电子膨胀阀"]) };
-    numericRanges = {};
-    sortLevels = [{ key: defaultSort.key, dir: defaultSort.dir }];
-    const addBtn = document.getElementById("add-sort-level");
-    if (addBtn) addBtn.addEventListener("click", addSortLevel);
+function cell(item, key) {
+  const td = node("td");
+  td.dataset.key = key;
+  const value = display(item, key);
+  if (key === "title" || key === "review") {
+    td.append(button(value, () => evidence(item), key === "review" && item.review === "有差异待核" ? "link warn" : "link"));
+  } else if (key === "sources") {
+    for (const source of item.sources) td.append(node("span", source, "source-tag"));
+  } else {
+    td.textContent = value;
+    if (value === UNKNOWN) td.className = "unknown";
+    if (item.conflicts?.[key]?.length) td.append(button("待核", () => evidence(item), "warn badge"));
+    else if (key === "apf" && preferred(item)) td.append(node("span", "优选", "badge"));
+    else if (item.hardware_evidence[key]) addLink(td, item.hardware_evidence[key].url, " ↗");
+  }
+  return td;
+}
+
+function renderTable(nextPage = 1) {
+  page = nextPage;
+  results = applyFilters().sort(compareRows);
+  const {fixed, shown: keys} = selectedColumns();
+  renderColumns(fixed, keys);
+  renderActive();
+  tableHead(keys);
+  const body = $("table-body");
+  body.replaceChildren();
+  const offset = (page - 1) * PAGE_SIZE;
+  for (const item of results.slice(offset, offset + PAGE_SIZE)) {
+    const tr = node("tr");
+    tr.dataset.identity = item.identity_key;
+    for (const key of keys) tr.append(cell(item, key));
+    body.append(tr);
+  }
+  if (!results.length) {
+    const td = node("td", "暂无匹配机型，试试减少筛选条件。", "empty");
+    td.colSpan = keys.length;
+    const tr = node("tr");
+    tr.append(td);
+    body.append(tr);
+  }
+  const count = $("result-count");
+  count.textContent = results.length + " / " + rows.length + " 款";
+  Object.assign(count.dataset, {matched: results.length, total: rows.length});
+  $("page-status").textContent = "第 " + page + " / " + Math.max(1, Math.ceil(results.length / PAGE_SIZE)) + " 页";
+  $("prev-page").disabled = page <= 1;
+  $("next-page").disabled = page * PAGE_SIZE >= results.length;
+  $("export-all").disabled = !rows.length;
+  $("export-current").disabled = !results.length;
+  syncHeader(true);
+}
+
+// Keep natural page scrolling while fixing the header and bottom scrollbar to the viewport.
+function syncHeader(rebuild = false) {
+  const wrap = document.querySelector(".table-wrap");
+  if (!wrap) return;
+  const sticky = $("sticky-header"), table = $("data-table"), head = $("table-head");
+  if (rebuild) {
+    const clone = node("table");
+    const copy = head.parentNode.cloneNode(true);
+    copy.firstElementChild.removeAttribute("id");
+    [...copy.querySelectorAll("th")].forEach((th, i) => {
+      th.style.width = head.children[i].getBoundingClientRect().width + "px";
+      th.querySelector("button")?.setAttribute("tabindex", "-1");
+      th.addEventListener("click", () => head.children[i].click());
+    });
+    clone.append(copy);
+    clone.style.width = table.offsetWidth + "px";
+    sticky.replaceChildren(clone);
+    $("table-scrollbar").firstElementChild.style.width = table.scrollWidth + "px";
+  }
+  const rect = wrap.getBoundingClientRect();
+  sticky.hidden = rect.top >= 0 || rect.bottom <= head.offsetHeight;
+  sticky.style.width = wrap.clientWidth + "px";
+  sticky.style.left = rect.left + "px";
+  sticky.scrollLeft = $("table-scrollbar").scrollLeft = wrap.scrollLeft;
+}
+
+function csvCell(value) {
+  let text = String(value ?? "");
+  if (/^\s*[=+@\-＝＋＠－]/u.test(text) || /^[\t\r\n]/.test(text)) text = "'" + text;
+  return '"' + text.replace(/"/g, '""') + '"';
+}
+
+function csvFor(items) {
+  const header = [...columnKeys.map(k => labels[k]), "型号标识", "来源链接", "节流证据", "铜管证据", "待核字段"];
+  const records = items.map(item => [...columnKeys.map(key => display(item, key)), item.identity_key,
+    item.source_urls.join(" | "), ...HARDWARE.map(k => safeLink(item.hardware_evidence[k]?.url)),
+    Object.keys(item.conflicts || {}).filter(k => item.conflicts[k]?.length).join(" | ")]);
+  return "\ufeff" + [header, ...records].map(row => row.map(csvCell).join(",")).join("\r\n");
+}
+
+function exportRows(items, name) {
+  const href = URL.createObjectURL(new Blob([csvFor(items)], {type: "text/csv;charset=utf-8"}));
+  const link = node("a");
+  Object.assign(link, {href, download: "空调-" + name + ".csv"});
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(href), 1000);
+}
+
+function bind() {
+  $("global-search").addEventListener("input", e => { search = e.target.value; renderTable(); });
+  $("clear-preferences").onclick = () => resetScope("preference", false);
+  $("restore-preferences").onclick = () => resetScope("preference", true);
+  $("clear-common").onclick = () => resetScope("common", false);
+  $("restore-common").onclick = () => resetScope("common", true);
+  $("clear-all").onclick = () => resetScope(null, false);
+  $("reset-all").onclick = () => resetScope(null, true);
+  $("prefer-sources").onchange = e => { preferSources = e.target.checked; renderTable(); };
+  $("add-sort-level").onclick = () => {
+    const field = config.sort_fields.find(f => !sortLevels.some(l => l.key === f.key));
+    if (field && sortLevels.length < MAX_SORT_LEVELS) sortLevels.push({key: field.key, dir: "desc"});
     renderSortLevels();
-    renderAll();
-    syncTableScrollbar();
-    setupStickyHeader();
-  })
-  .catch((err) => {
-    const tbody = document.getElementById("table-body");
-    if (tbody) tbody.innerHTML =
-      `<tr><td colspan="16" class="unknown">数据加载失败：${err.message}（部署工作流可能尚未生成数据）</td></tr>`;
-  });
+    renderTable();
+  };
+  $("default-columns").onclick = () => { visible = new Set(config.columns); renderTable(page); };
+  $("all-columns").onclick = () => { visible = new Set(columnKeys); renderTable(page); };
+  $("prev-page").onclick = () => { renderTable(page - 1); $("result-count").scrollIntoView(); };
+  $("next-page").onclick = () => { renderTable(page + 1); $("result-count").scrollIntoView(); };
+  $("export-all").onclick = () => exportRows(rows, "合格全集");
+  $("export-current").onclick = () => exportRows(results, "当前结果");
+  const wrap = document.querySelector(".table-wrap");
+  if (wrap) {
+    window.addEventListener("resize", () => syncHeader(true));
+    window.addEventListener("scroll", () => syncHeader(), {passive: true});
+    wrap.addEventListener("scroll", () => syncHeader(), {passive: true});
+    $("table-scrollbar").onscroll = e => { wrap.scrollLeft = e.target.scrollLeft; };
+  }
+}
+
+async function loadJson(url) {
+  const response = await fetch(url, {cache: "no-cache"});
+  if (!response.ok) throw new Error(url + " HTTP " + response.status);
+  return response.json();
+}
+
+async function start() {
+  const [data, settings] = await Promise.all([loadJson(DATA_URL), loadJson(CONFIG_URL)]);
+  config = settings;
+  labels = {...Object.fromEntries(config.sort_fields.map(f => [f.key, f.label])), ...config.extra_columns};
+  columnKeys = [...new Set([...config.columns, ...Object.keys(labels)])].filter(k => k !== "indoor_noise_max");
+  visible = new Set(config.columns);
+  rows = data.items.filter(admitted).map(prepareRow);
+  const omitted = data.items.length - rows.length;
+  const stamp = new Date(data.generated_at);
+  $("updated").textContent = (Number.isFinite(stamp.getTime()) ? stamp.toLocaleDateString("zh-CN") + " 更新 · " : "") +
+    rows.length + " 款合格机型" + (omitted ? " · 已隐藏 " + omitted + " 款未通过准入的机型" : "");
+  bind();
+  renderSortLevels();
+  resetScope(null, true);
+}
+
+start().catch(error => {
+  $("updated").textContent = "数据加载失败";
+  $("result-count").textContent = "暂时无法显示机型";
+  $("error").hidden = false;
+  $("error").textContent = "请刷新重试。加载详情：" + error.message;
+});

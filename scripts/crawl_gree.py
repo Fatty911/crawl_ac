@@ -19,10 +19,12 @@ from typing import Any
 
 try:
     from scripts.crawler_utils import parse_number
-    from scripts.crawl_runtime import Budget, human_delay
+    from scripts.crawl_runtime import Budget
+    from scripts.node_rotator import make_rotator, required_proxy
 except ModuleNotFoundError:
     from crawler_utils import parse_number
-    from crawl_runtime import Budget, human_delay
+    from crawl_runtime import Budget
+    from node_rotator import make_rotator, required_proxy
 
 LIST_URL = "https://www.gree.com.cn/cmsProduct/list/41"
 VIEW_URL = "https://www.gree.com.cn/cmsProduct/view/{pid}"
@@ -91,9 +93,9 @@ def map_item(specs: dict[str, str], model: str) -> dict[str, Any]:
     if eg:
         item["energy_grade"] = eg
     inv = specs.get("变频/定频", "")
-    if "变频" in inv:
+    if inv.strip() in ("变频", "直流变频", "全直流变频"):
         item["inverter"] = True
-    elif "定频" in inv:
+    elif inv.strip() in ("定频", "非变频"):
         item["inverter"] = False
     apf = specs.get("APF(GB21455-2019)", "") or specs.get("APF", "")
     if apf:
@@ -118,31 +120,33 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Gree official site crawler")
     parser.add_argument("--output", required=True)
     parser.add_argument("--time-budget", type=int, default=0)
-    parser.add_argument("--min-records", type=int, default=5)
+    parser.add_argument("--min-records", type=int, default=50)
     parser.add_argument("--max-detail", type=int, default=0,
                         help="max products to fetch (0=all)")
     parser.add_argument("--proxy", default=None,
                         help="proxy URL for playwright (default: HTTP_PROXY env)")
     args = parser.parse_args()
-
-    from playwright.sync_api import sync_playwright
+    args.min_records = max(50, args.min_records)
 
     budget = Budget(args.time_budget)
-    proxy = args.proxy or None
+    proxy = required_proxy(args.proxy)
+    rotator = make_rotator()
     all_items: list[dict[str, Any]] = []
     seen: set[str] = set()
 
+    from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
         browser = p.chromium.launch(
             headless=True, args=["--disable-blink-features=AutomationControlled"])
         ctx = browser.new_context(
             user_agent=UA, locale="zh-CN", ignore_https_errors=True,
-            proxy={"server": proxy} if proxy else None)
+            proxy={"server": proxy}, service_workers="block")
+        rotator.bind_browser(ctx, budget)
         page = ctx.new_page()
 
         # 1) 列表
-        page.goto(LIST_URL, timeout=45000, wait_until="domcontentloaded")
-        page.wait_for_timeout(5000)
+        page.goto(LIST_URL, timeout=budget.timeout(45) * 1000, wait_until="domcontentloaded")
+        page.wait_for_timeout(budget.timeout(5) * 1000)
         links = fetch_list_links(page)
         print(f"列表页产品链接: {len(links)}")
         if args.max_detail:
@@ -150,19 +154,19 @@ def main() -> int:
 
         # 2) 详情（逐产品）
         for idx, url in enumerate(links):
-            if budget.expired():
+            if budget.expired() or rotator.paused:
                 print("time budget expired, stop")
                 break
             pid = url.rstrip("/").split("/")[-1]
             try:
-                page.goto(url, timeout=45000, wait_until="domcontentloaded")
-                page.wait_for_timeout(5000)
+                page.goto(url, timeout=budget.timeout(45) * 1000, wait_until="domcontentloaded")
+                page.wait_for_timeout(budget.timeout(5) * 1000)
                 # 点功能参数 tab
                 clicked = False
                 for txt in ("功能参数", "参数"):
                     try:
-                        page.get_by_text(txt, exact=False).first.click(timeout=4000)
-                        page.wait_for_timeout(2500)
+                        page.get_by_text(txt, exact=False).first.click(timeout=budget.timeout(4) * 1000)
+                        page.wait_for_timeout(budget.timeout(2.5) * 1000)
                         clicked = True
                         break
                     except Exception:
@@ -176,7 +180,7 @@ def main() -> int:
                     continue
                 # 逐型号点击提取规格（绑定校验：规格的产品型号必须=目标型号）
                 for model in models:
-                    if budget.expired():
+                    if budget.expired() or rotator.paused:
                         break
                     clean_model = re.sub(r"\s+", "", model)
                     if clean_model in seen:
@@ -184,8 +188,8 @@ def main() -> int:
                     # 点击目标型号（若当前规格不是该型号）
                     for attempt in range(2):
                         try:
-                            page.get_by_text(model, exact=True).first.click(timeout=4000)
-                            page.wait_for_timeout(1800)
+                            page.get_by_text(model, exact=True).first.click(timeout=budget.timeout(4) * 1000)
+                            page.wait_for_timeout(budget.timeout(1.8) * 1000)
                         except Exception:
                             pass
                         spec_text = extract_spec_text(page)
@@ -212,13 +216,13 @@ def main() -> int:
         "count": len(all_items),
         "items": all_items,
     }
+    if len(all_items) < args.min_records:
+        print(f"FAIL: only {len(all_items)} records (< {args.min_records})")
+        return 1
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     print(f"artifact written: {out} ({len(all_items)} items)")
-    if len(all_items) < args.min_records:
-        print(f"FAIL: only {len(all_items)} records (< {args.min_records})")
-        return 1
     return 0
 
 

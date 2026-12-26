@@ -11,7 +11,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: merge-and-filter
+  group: ac-verified-publication
   cancel-in-progress: false
 
 jobs:
@@ -76,13 +76,13 @@ jobs:
           python scripts/download_latest_crawler_artifact.py             --repo "$GITHUB_REPOSITORY"             --workflow crawl-suning.yml             --artifact-prefix suning-data-             --output data/raw/suning/latest.json             --min-records 50             2> >(tee "$RUNNER_TEMP/suning-artifact.err" >&2)
           suning_status=$?
           midea_status=0
-          python scripts/download_latest_crawler_artifact.py             --repo "$GITHUB_REPOSITORY"             --workflow crawl-midea.yml             --artifact-prefix midea-data-             --output data/raw/midea/latest.json             --min-records 5             2> >(tee "$RUNNER_TEMP/midea-artifact.err" >&2)
+          python scripts/download_latest_crawler_artifact.py             --repo "$GITHUB_REPOSITORY"             --workflow crawl-midea.yml             --artifact-prefix midea-data-             --output data/raw/midea/latest.json             --min-records 50             2> >(tee "$RUNNER_TEMP/midea-artifact.err" >&2)
           midea_status=$?
           gree_status=0
-          python scripts/download_latest_crawler_artifact.py             --repo "$GITHUB_REPOSITORY"             --workflow crawl-gree.yml             --artifact-prefix gree-data-             --output data/raw/gree/latest.json             --min-records 5             2> >(tee "$RUNNER_TEMP/gree-artifact.err" >&2)
+          python scripts/download_latest_crawler_artifact.py             --repo "$GITHUB_REPOSITORY"             --workflow crawl-gree.yml             --artifact-prefix gree-data-             --output data/raw/gree/latest.json             --min-records 50             2> >(tee "$RUNNER_TEMP/gree-artifact.err" >&2)
           gree_status=$?
           leader_status=0
-          python scripts/download_latest_crawler_artifact.py             --repo "$GITHUB_REPOSITORY"             --workflow crawl-leader.yml             --artifact-prefix leader-data-             --output data/raw/leader/latest.json             --min-records 5             2> >(tee "$RUNNER_TEMP/leader-artifact.err" >&2)
+          python scripts/download_latest_crawler_artifact.py             --repo "$GITHUB_REPOSITORY"             --workflow crawl-leader.yml             --artifact-prefix leader-data-             --output data/raw/leader/latest.json             --min-records 50             2> >(tee "$RUNNER_TEMP/leader-artifact.err" >&2)
           leader_status=$?
           jd_tower_status=0
           python scripts/download_latest_crawler_artifact.py \
@@ -90,7 +90,7 @@ jobs:
             --workflow crawl-jd-tower.yml \
             --artifact-prefix jd-tower-data- \
             --output data/raw/jd/tower/latest.json \
-            --min-records 5 \
+            --min-records 50 \
             2> >(tee "$RUNNER_TEMP/jd-tower-artifact.err" >&2)
           jd_tower_status=$?
           set -e
@@ -99,6 +99,8 @@ jobs:
              [ "$zol_status" -ne 0 ] &&
              [ "$jd_status" -ne 0 ] &&
              [ "$suning_status" -ne 0 ] &&
+             [ "$gree_status" -ne 0 ] && [ "$leader_status" -ne 0 ] &&
+             [ "$midea_status" -ne 0 ] && [ "$jd_tower_status" -ne 0 ] &&
              grep -Fq "no unexpired artifact" "$RUNNER_TEMP/pconline-artifact.err" &&
              grep -Fq "no unexpired artifact" "$RUNNER_TEMP/zol-artifact.err" &&
              grep -Fq "no unexpired artifact" "$RUNNER_TEMP/jd-artifact.err"; then
@@ -117,22 +119,23 @@ jobs:
           if [ "$gree_status" -eq 0 ]; then AVAILABLE="$AVAILABLE data/raw/gree/latest.json"; fi
           if [ "$midea_status" -eq 0 ]; then AVAILABLE="$AVAILABLE data/raw/midea/latest.json"; fi
           if [ "$suning_status" -eq 0 ]; then AVAILABLE="$AVAILABLE data/raw/suning/latest.json"; fi
+          test -n "$AVAILABLE"
           echo "AVAILABLE_ARTIFACTS=$AVAILABLE" >> "$GITHUB_ENV"
 
       - name: Download published baseline
         if: steps.artifacts.outputs.skip != 'true'
         run: |
-          mkdir -p baseline
-          gh release download data-latest \
-            --pattern ac-latest.json \
-            --dir baseline || true
+          python scripts/download_verified_release.py --repo "$GITHUB_REPOSITORY" --no-legacy --dir verified
+          python scripts/prepare_cnb_pages.py --archive verified/verified-site.zip --manifest verified/manifest.json --site previous --baseline-only
+          python scripts/preserve_publish_baseline.py --rebuild --baseline previous/data/latest.json --cache crawl_state/hardware_cache.json --output baseline/ac-latest.json
+          python scripts/audit_pages_payload.py --baseline previous/data/latest.json --payload baseline/ac-latest.json
 
       - name: Merge, deduplicate, and enforce publication requirements
         if: steps.artifacts.outputs.skip != 'true'
         run: |
           mkdir -p data/work dist
           python scripts/merge_data.py \
-            $AVAILABLE_ARTIFACTS \
+            $AVAILABLE_ARTIFACTS --baseline baseline/ac-latest.json \
             --output data/work/candidate.json \
             --rejected-output data/work/rejected.json \
             --min-source-records 50
@@ -165,24 +168,12 @@ jobs:
             --rejected data/work/rejected.json \
             --output dist/merge-evidence-report.json
 
-      - name: Create or update rolling data release
+          python scripts/analyze_single_source.py --payload dist/ac-latest.json --previous baseline/ac-latest.json --output dist/single-source-report.json
+
+      - name: Publish immutable release and trigger exact Pages deployment
         if: steps.artifacts.outputs.skip != 'true'
         run: |
-          if gh release view data-latest >/dev/null 2>&1; then
-            gh release edit data-latest \
-              --title "Latest verified AC data" \
-              --notes "Automated verified dataset from PConline, ZOL, and JD."
-          else
-            gh release create data-latest \
-              --target main \
-              --title "Latest verified AC data" \
-              --notes "Automated verified dataset from PConline, ZOL, and JD."
-          fi
-          gh release upload data-latest \
-            dist/ac-latest.json \
-            dist/merge-evidence-report.json \
-            --clobber
-
-      - name: Trigger Pages deployment
-        if: steps.artifacts.outputs.skip != 'true'
-        run: gh workflow run deploy-pages.yml --ref main
+          python scripts/prepare_pages_payload.py --input dist/ac-latest.json --docs-dir docs
+          newest=$(python scripts/download_verified_release.py --repo "$GITHUB_REPOSITORY" --no-legacy --print-tag)
+          test "$newest" = "$(cat verified/selected-release.txt)"
+          python scripts/publish_github_release.py --site-dir docs --repo "$GITHUB_REPOSITORY" --workflow cnb-pages.yml

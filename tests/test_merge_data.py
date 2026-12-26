@@ -169,7 +169,7 @@ class TestPreserveInheritHardware:
         assert item["coil_rows"] == "双排", "应继承 coil_rows"
         assert item["hardware_evidence_url"] == "https://example.com/e"
 
-    def test_no_inherit_when_candidate_has_value(self):
+    def test_unverified_conflicting_values_stay_unknown(self):
         from preserve_publish_baseline import preserve
         candidate = {"items": [
             {"identity_key": "kfr35gw/x", "brand": "华凌", "model": "KFR-35GW/X",
@@ -187,7 +187,8 @@ class TestPreserveInheritHardware:
         ]}
         result = preserve(candidate, baseline)
         item = result["items"][0]
-        assert item["throttle_type"] == "毛细管", "candidate 有值时不覆盖"
+        assert item["throttle_type"] == "未知"
+        assert "throttle_type" in item["conflicts"]
 
 
 
@@ -201,7 +202,7 @@ class TestPreserveInheritHardware:
              "atomic_source_names": ["PConline"], "source_count": 1,
              "source_urls": ["u"], "source_ranks": []},
         ]}
-        cache = {"kfr35gw/n8ha1iii-h": {"throttle_type": "电子膨胀阀",
+        cache = {"kfr35gw/n8ha1iii-h": {"model": "KFR-35GW/N8HA1III-H", "throttle_type": "电子膨胀阀",
                                         "coil_rows": "双排",
                                         "evidence_url": "https://example.com/e"}}
         result = preserve(candidate, None, cache)
@@ -256,7 +257,7 @@ class TestValueNormalization:
         merged = merge_group("kfr35gw/n8ha1iii-h", [row])
         assert merged["hp"] == "1.5匹"
         assert merged["energy_grade"] == "新一级"
-        assert merged["coil_rows"] == "双排"
+        assert merged["coil_rows"] == "未知"  # 未提供硬件证据网址
 
 
 
@@ -273,10 +274,10 @@ class TestValueNormalization:
 
 
     def test_3p_wall_mounted_apf_floor(self):
-        """3匹挂机（72GW）APF 按柜机标准 4.2（大匹数挂机天花板低）。"""
+        """大匹数挂机仍执行壁挂式准入线。"""
         from merge_data import check_publication, tier_apf_floor
-        assert tier_apf_floor("壁挂式", "3匹") == 4.2
-        assert tier_apf_floor("壁挂式", "2匹") == 4.2
+        assert tier_apf_floor("壁挂式", "3匹") == 5.0
+        assert tier_apf_floor("壁挂式", "2匹") == 5.0
         assert tier_apf_floor("壁挂式", "1.5匹") == 5.0
         assert tier_apf_floor("立柜式", "3匹") == 4.2
         item = {"identity_key": "kfr72gw/x", "brand": "格力", "model": "KFR-72GW/X",
@@ -284,7 +285,8 @@ class TestValueNormalization:
                 "atomic_source_names": ["PConline"], "source_count": 1,
                 "source_urls": ["u"], "source_ranks": []}
         ok, reasons = check_publication(item)
-        assert ok, f"3匹挂机应通过：{reasons}"
+        assert not ok and "apf" in reasons[0]
+        assert check_publication(dict(item, apf=5.0))[0]
         # 1.5匹挂机保持严格
         item2 = dict(item, hp="1.5匹", apf=4.8)
         ok2, _ = check_publication(item2)
@@ -316,7 +318,7 @@ class TestMergeGroup:
         assert merged["atomic_source_names"] == ["PConline", "ZOL", "JD"]
         assert merged["apf"] == 5.3
         assert merged["air_flow"] == 730
-        assert merged["coil_rows"] == "双排"
+        assert merged["coil_rows"] == "未知"  # 未提供硬件证据网址
         assert merged["price"] == 1499
         assert len(merged["source_urls"]) == 3
 

@@ -5,10 +5,13 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+import pytest
+import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 from node_rotator import NodeRotator  # noqa: E402
+from scripts.crawl_runtime import Budget
 
 
 class _FakeController:
@@ -61,6 +64,44 @@ def make_rotator(nodes, tmp_path):
 
 
 class TestRotation:
+    def test_request_adapter_pins_proxy_and_rotates_without_hidden_retries(self, tmp_path, monkeypatch):
+        rotator, controller = make_rotator(["n1", "n2"], tmp_path)
+        session = requests.Session()
+        monkeypatch.setenv("PROXY_ENABLED", "false")
+        with pytest.raises(RuntimeError):
+            rotator.bind_session(session, Budget(60))
+        proxy = "http://127.0.0.1:7890"
+        monkeypatch.setenv("PROXY_ENABLED", "true")
+        monkeypatch.setenv("HTTP_PROXY", proxy)
+        monkeypatch.setenv("HTTPS_PROXY", proxy)
+        monkeypatch.setenv("NO_PROXY", "*")
+        rotator.bind_session(session, Budget(10))
+        seen = []
+
+        def send(adapter, request, **options):
+            assert options["proxies"] == {"http": proxy, "https": proxy}
+            assert options["timeout"] <= 10 and adapter.max_retries.total == 0
+            seen.append(controller.selected)
+            response = requests.Response()
+            response.status_code = 429 if len(seen) == 2 else 200
+            response._content = b""
+            return response
+
+        monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+        session.get("https://item.jd.com/123.html", timeout=30)
+        session.get("https://item.jd.com/124.html", timeout=30)
+        with pytest.raises(RuntimeError):
+            session.get("https://item.jd.com/125.html")
+        assert seen == ["n1", "n2"]
+        assert "n2" in rotator._runtime_blacklist
+
+    def test_switch_failure_stops_before_outbound_request(self, tmp_path, monkeypatch):
+        rotator, _ = make_rotator(["n1"], tmp_path)
+        monkeypatch.setattr(rotator, "switch", lambda _: False)
+        with pytest.raises(RuntimeError):
+            rotator.rotate()
+        assert rotator.paused
+
     def test_round_robin(self, tmp_path):
         rotator, _ = make_rotator(["n1", "n2", "n3"], tmp_path)
         assert rotator.next_node() == "n1"
@@ -81,12 +122,14 @@ class TestRotation:
         assert rotator.next_node() == "n2"
         assert rotator.next_node() == "n2"  # n1 stays blacklisted
 
-    def test_full_blacklist_resets(self, tmp_path):
+    def test_full_blacklist_pauses_until_next_run(self, tmp_path):
         rotator, _ = make_rotator(["n1", "n2"], tmp_path)
         rotator.mark_failure("n1", blocked=True)
         rotator.mark_failure("n2", blocked=True)
-        # 全部黑名单 -> 清空重探（宁可重探也不整体失败）
-        assert rotator.next_node() in ("n1", "n2")
+        assert rotator.next_node() == ""
+        assert rotator.paused
+        next_run, _ = make_rotator(["n1", "n2"], tmp_path)
+        assert next_run.rotate() == "n1"
 
 
 class TestFailureTracking:

@@ -15,6 +15,11 @@ import urllib.request
 import uuid
 import zipfile
 
+try:
+    from scripts.prepare_pages_payload import validate_site
+except ModuleNotFoundError:
+    from prepare_pages_payload import validate_site
+
 
 def site_file(site, relative):
     path = site / relative
@@ -132,6 +137,8 @@ class GitHub:
                 asset = json.loads(response.read())
         if asset.get('state') != 'uploaded' or asset.get('size') != size:
             raise RuntimeError(f'incomplete Release upload: {name}')
+        if asset.get('digest') and asset['digest'] != 'sha256:' + file_hash(path):
+            raise RuntimeError(f'Release upload checksum mismatch: {name}')
 
 
 def publish(api, assets, tag, ref, workflow=None):
@@ -160,6 +167,8 @@ def main(argv=None):
     if not token: raise ValueError('missing GitHub publishing token')
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', args.repo):
         raise ValueError('repo must be owner/repository')
+    if args.repo.split('/')[-1] == 'crawl_ac':
+        validate_site(args.site_dir)
     assets = collect_assets(args.site_dir, args.repo)
     with tempfile.TemporaryDirectory(prefix='cnb-release-') as scratch:
         archive = Path(scratch) / 'verified-site.zip'

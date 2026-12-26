@@ -7,27 +7,41 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any
 
-try:
-    from scripts.merge_data import (
-        check_publication,
-        normalize_model_identity,
-    )
-except ModuleNotFoundError:
-    from merge_data import check_publication, normalize_model_identity
+if __package__:
+    from .merge_data import identity_of, canonical_source, quarantine
+    from .preserve_publish_baseline import baseline_rows
+else:
+    from merge_data import identity_of, canonical_source, quarantine
+    from preserve_publish_baseline import baseline_rows
 
 
-def identities(payload: dict[str, Any], eligible_only: bool = False) -> set[str]:
-    result = set()
-    for item in payload.get("items", []):
-        if eligible_only and not check_publication(item)[0]:
+def identities(payload, eligible_only=False):
+    rows = baseline_rows(payload) if eligible_only else payload["items"]
+    return {identity_of(row) for row in rows}
+
+
+def regressions(baseline, candidate):
+    current = {identity_of(row): row for row in candidate["items"]}
+    errors = []
+    retired = quarantine.ledger(candidate)
+    if any(r not in retired for r in quarantine.ledger(baseline)):
+        errors.append("source regression: dropped quarantine receipts")
+    for previous in baseline_rows(baseline):
+        previous = quarantine.clean(previous, retired)
+        key = identity_of(previous)
+        item = current.get(key)
+        if not item:
+            errors.append(f"identity regression: missing {key}")
             continue
-        # Recompute with the current identity schema so a deliberate identity
-        # migration does not look like a total publish shrink merely because
-        # the persisted hash values were produced by an older algorithm.
-        result.add(normalize_model_identity(item.get('model') or item.get('title')))
-    return result
+        if quarantine.clean(item, retired) != item:
+            errors.append(f"retired Suning link restored: {key}")
+        sources = {canonical_source(s) for s in previous.get("atomic_source_names", [])}
+        lost = sources - set(item.get("atomic_source_names", []))
+        lost_urls = set(previous.get("source_urls", [])) - set(item.get("source_urls", []))
+        if lost or lost_urls:
+            errors.append(f"source regression: {key} lost {sorted(lost)} and {len(lost_urls)} links")
+    return errors
 
 
 def main() -> int:
@@ -37,13 +51,16 @@ def main() -> int:
     args = parser.parse_args()
     baseline_path = Path(args.baseline)
     if not baseline_path.exists() or baseline_path.stat().st_size == 0:
-        print("no baseline release; superset check skipped for first publication")
-        return 0
+        print("missing required published baseline")
+        return 2
     baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
     candidate = json.loads(Path(args.candidate).read_text(encoding="utf-8"))
-    missing = identities(baseline, eligible_only=True) - identities(candidate)
+    if not baseline.get("items") or not candidate.get("items"):
+        print("missing baseline or candidate records")
+        return 2
+    missing = regressions(baseline, candidate)
     if missing:
-        print(f"publish shrink detected: {len(missing)} identities missing", file=sys.stderr)
+        print(f"publish shrink detected: {len(missing)} regressions: {missing[:5]}", file=sys.stderr)
         for key in sorted(missing)[:20]:
             print(f"  {key}", file=sys.stderr)
         return 2

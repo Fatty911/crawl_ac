@@ -16,11 +16,18 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import sys
+import math
+from urllib.parse import urlsplit
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+if __package__:
+    from . import suning_quarantine as quarantine
+else:
+    import suning_quarantine as quarantine
+
 
 SOURCE_ALIASES = {
     "zol": "ZOL",
@@ -54,7 +61,10 @@ BRAND_ALIASES = {
     "xiaomi": "小米",
     "米家": "小米",
     "daikin": "大金",
-    "mitsubishi": "三菱电机",
+    "mitsubishi electric": "三菱电机",
+    "mitsubishi heavy industries": "三菱重工",
+    "mitsubishi": "三菱",
+    "富士通将军": "富士通将军",
     "panasonic": "松下",
     "chigo": "志高",
     "skyworth": "创维",
@@ -71,54 +81,58 @@ BRAND_ALIASES = {
     "CASARTE": "卡萨帝",
 }
 
-# 空调型号模式：KFR-35GW/N8HA1Ⅲ-P、KFR-72LW/N8KS1-1U、KF-26GW/...、KFRD-...
+# 型号变体中的 @、+、括号及连写 B1 都可能区分产品。只折叠独立的 B1 标记，B2、B3 可能是 APF 不同的实际机型。
 AC_MODEL_PATTERN = re.compile(
-    r"KFRD?|KFD?|KF"  # KF=单冷 KFR=冷暖 KFRD=带电辅
+    r"(KFRD?|KFD?)\s*-?\s*(\d{2,3})\s*([A-Z]{1,6})\s*/\s*"
+    r"([A-Z0-9()@+._-]+(?:套机[A-Z0-9]+)?)", re.I | re.ASCII,
 )
 
-# 罗马数字/特殊字符归一
-_ROMAN = str.maketrans({"Ⅰ": "I", "Ⅱ": "II", "Ⅲ": "III", "Ⅳ": "IV", "Ⅴ": "V",
-                        "Ⅵ": "VI", "Ⅶ": "VII", "Ⅷ": "VIII", "Ⅸ": "IX", "Ⅹ": "X"})
+
+def _model_token(text: Any) -> str:
+    """Strip title punctuation once, without deleting balanced parentheses in the model."""
+    original = unicodedata.normalize("NFKC", str(text or "")).replace("−", "-")
+    match = AC_MODEL_PATTERN.search(original)
+    if not match:
+        return ""
+    token = match.group().rstrip(".-")
+    if token.endswith("(") and re.match(r"[\u4e00-\u9fff]", original[match.end():]):
+        token = token[:-1]
+    while token.endswith(")") and token.count(")") > token.count("("):
+        token = token[:-1]
+    if token.count("(") != token.count(")") or token.endswith(("@", "+")):
+        return ""
+    return token
 
 
 def normalize_model_identity(text: Any) -> str:
-    """Extract the canonical AC model identity from a title/spec value.
-
-    Examples:
-      '华凌KFR-35GW/N8HA1Ⅲ-H' -> 'kfr35gw/n8ha1iii-h'
-      '美的空调 1.5匹 KFR-35GW/N8HA1Ⅲ-P' -> 'kfr35gw/n8ha1iii-p'
-      'KFR-72LW/N8KS1-1U' -> 'kfr72lw/n8ks1-1u'
-    Unknown input returns '' (fail closed downstream).
-    """
-    original = unicodedata.normalize("NFKC", str(text or "")).translate(_ROMAN)
-    match = re.search(
-        r"(KFRD?|KFD?|KF)\s*[-－]?\s*(\d{2,3})\s*([A-Z]{1,6})?\s*/?\s*([0-9A-Za-zⅢⅣ()\-]{2,40})",
-        original,
-    )
+    match = AC_MODEL_PATTERN.fullmatch(_model_token(text))
     if not match:
         return ""
-    head = (match.group(1) or "").lower()
-    capacity = match.group(2)
-    suffix = re.sub(r"\s+", "", (match.group(3) or "").upper())
-    variant = re.sub(r"[\s_\-]+", "-", (match.group(4) or "").upper())
-    variant = variant.strip("-")
-    # 末尾能效后缀归一：同一机型不同源写法差异（如奥克斯 BpR3AQD600(B1) vs BpR3AQD600、
-    # JD21+B1 vs JD21）——(B1)/(B2)/+B1/-B1 是能效等级代码，不改变机型身份。
-    # 注意：不处理括号内产品代号（如格力 KFR-50LW/(50504)FNhAa-B1 的 (50504) 必须保留）
-    variant = re.sub(r"[\s+\-(]*B[1-3][)\s\-]*$", "", variant)
-    identity = f"{head}{capacity}{suffix}/{variant}".lower()
-    return identity
+    head, size, kind, variant = match.groups()
+    variant = re.sub(r"(?:[-+]B1|\(B1\))$", "", variant.rstrip(".-"), flags=re.I)
+    if not re.search("[A-Za-z0-9]", variant) or len(variant) > 64:
+        return ""
+    return f"{head}{size}{kind}/{variant}".lower()
 
 
-def normalize_brand(brand: Any) -> str:
-    text = str(brand or "").strip()
-    lowered = text.lower()
-    if lowered in BRAND_ALIASES:
-        return BRAND_ALIASES[lowered]
-    for key, value in BRAND_ALIASES.items():
-        if len(key) > 1 and key in text:
-            return value
-    return text
+def precise_model(row: dict) -> str:
+    """Restore only an unambiguous continuation of a truncated catalogue model."""
+    model = row.get("model")
+    raw = row.get("model_raw")
+    if (not normalize_model_identity(model) or model == row.get("identity_key")) and normalize_model_identity(raw):
+        model = raw
+    base = normalize_model_identity(model)
+    title = unicodedata.normalize("NFKC", str(row.get("title") or "")).replace("−", "-")
+    matches = list(AC_MODEL_PATTERN.finditer(title))
+    if len(matches) == 1:
+        full = normalize_model_identity(title)
+        if full and (not base or full.startswith((base + "@", base + "+", base + "套机"))):
+            return _model_token(title)
+    return _model_token(model) if base else ""
+
+
+def identity_of(row: dict) -> str:
+    return normalize_model_identity(precise_model(row))
 
 
 def parse_hp(value: Any) -> float | None:
@@ -136,14 +150,17 @@ def _clean(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
 
 
+BRAND_KEYS = {k.casefold(): v for k, v in BRAND_ALIASES.items()}
+
+
 def normalize_brand(value: Any) -> str:
     """品牌别名归一化 + 污染串清洗（brand 被标题污染如 '统帅KFR-50GW/18MDA81TU1'）。
     精确匹配优先；否则子串提取品牌词；再否则取中文字符前缀。"""
     text = _clean(value)
     if not text:
         return ""
-    if text in BRAND_ALIASES:
-        return BRAND_ALIASES[text]
+    if text.casefold() in BRAND_KEYS:
+        return BRAND_KEYS[text.casefold()]
     for key, alias in BRAND_ALIASES.items():
         if len(key) > 1 and key in text:
             return alias
@@ -182,7 +199,7 @@ def normalize_hp(value: Any) -> str:
             prefix = p
             rest = rest[1:]
             break
-    match = re.match(r"\s*(\d+(?:\.\d+)?)\s*[P匹]\s*$", rest)
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(?:HP|P|匹)?\s*", rest, flags=re.I)
     if not match:
         return text
     number = float(match.group(1))
@@ -191,13 +208,15 @@ def normalize_hp(value: Any) -> str:
 
 
 def normalize_energy_grade(value: Any) -> str:
-    if _clean(value) in SYNONYM_MAPS.get("energy_grade", {}):
-        return SYNONYM_MAPS["energy_grade"][_clean(value)]
-    """归并能效等级写法：'新一级能效'->'新一级'（用户归并要求）。"""
-    text = _clean(value)
-    if text == "新一级能效":
-        return "新一级"
-    return text
+    """Normalize explicit Chinese and numeric energy grades before comparison."""
+    text = unicodedata.normalize("NFKC", _clean(value))
+    if text in ("超一级", "超一级能效"):
+        return "超一级"
+    match = re.fullmatch(r"新?([一二三四五12345])级(?:能效)?", text)
+    if match:
+        level = match[1].translate(str.maketrans("一二三四五", "12345"))
+        return "新一级" if level == "1" else level + "级"
+    return SYNONYM_MAPS.get("energy_grade", {}).get(text, text)
 
 
 def normalize_coil_rows(value: Any) -> str:
@@ -224,176 +243,422 @@ def normalize_launch_date(value: Any) -> str:
 
 
 def parse_apf(value: Any) -> float | None:
-    if value is None or value == "":
+    # A range, an EER label or a sentence containing a number is not an APF reading.
+    match = re.fullmatch(r"(?:APF\s*[:：=]?\s*)?([0-9]+(?:\.[0-9]+)?)", _clean(value), re.I)
+    if not match:
         return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    match = re.search(r"(\d+(?:\.\d+)?)", str(value))
-    return float(match.group(1)) if match else None
+    number = float(match[1])
+    return number if math.isfinite(number) else None
 
 
 def tier_apf_floor(ac_type: str, hp: Any = None) -> float:
-    """APF 及格线（用户"核心参数速查"）：1.5匹挂机 >=5.0，3匹柜机 >=4.2。
-
-    大匹数挂机（2匹/3匹壁挂式，如 72GW）APF 天花板低（实测格力 72GW
-    APF=4.48），按柜机标准 >=4.2 判定——否则 2匹+ 挂机全部被误拒
-    （用户实测反馈：3匹挂机真实存在）。
-    """
-    if "柜" in (ac_type or ""):
-        return 4.2
-    hp_num = parse_hp(hp)
-    if hp_num is not None and hp_num > 1.5:
-        return 4.2  # 大匹数挂机按柜机标准
-    return 5.0
+    return 4.2 if ac_type == "立柜式" else 5.0
 
 
 def tier_apf_preferred(ac_type: str, hp: Any = None) -> float:
-    """APF 优选线：1.5匹挂机 >=5.3，3匹柜机 >=4.5；大匹数挂机 >=4.5。"""
-    if "柜" in (ac_type or ""):
-        return 4.5
-    hp_num = parse_hp(hp)
-    if hp_num is not None and hp_num > 1.5:
-        return 4.5
-    return 5.3
+    return 4.5 if ac_type == "立柜式" else 5.3
+
+
+HARD_FIELDS = ("ac_type", "inverter", "apf")
+HARDWARE = {"coil_rows": ("单排", "1.6排", "双排"), "throttle_type": ("电子膨胀阀", "毛细管")}
+OFFICIAL = {"Gree": "gree.com.cn", "Leader": "leader.com.cn", "MideaMall": "midea.cn"}
+FIELDS = (*HARD_FIELDS, "hp", "energy_grade", "air_flow", "cooling_capacity", "cooling_power",
+          "heating_capacity", "heating_power", "indoor_noise", "outdoor_noise", "price",
+          "refrigerant", "launch_date", "area", "control_mode", "indoor_size", "outdoor_size",
+          "series", "cool_heat_type", "power_spec", "color", "swing_mode", "hp_class",
+          "indoor_weight", "outdoor_weight", "currency")
+SOURCE_ALIASES.update({s.lower(): s for s in (*OFFICIAL, "Suning")})
+SOURCE_ORDER = ("PConline", "ZOL", "JD", *OFFICIAL, "Suning")
+
+
+def canonical_source(value):
+    return SOURCE_ALIASES.get(str(value).strip().lower(), "")
+
+
+def safe_url(url):
+    if not isinstance(url, str) or re.search(r"[\s\\<>\"'\x00-\x1f]", url):
+        return False
+    try:
+        parsed = urlsplit(url)
+        return (parsed.scheme in ("http", "https") and bool(parsed.hostname)
+                and "." in parsed.hostname and not parsed.username and not parsed.password
+                and not re.search(r"(?:^|\.)(?:local|localhost)\.?$|^[\d.]+$", parsed.hostname)
+                and parsed.port in (None, 80, 443) and parsed.path not in ("", "/"))
+    except ValueError:
+        return False
+
+
+def suning_sku_linked(row):
+    """A Suning link must belong to this SKU even when imported from old state."""
+    sku = str(row.get("source_product_id") or "")
+    url = row.get("source_url")
+    if row.get("source") != "Suning" or not re.fullmatch("[0-9]+", sku) or not safe_url(url):
+        return False
+    parts = urlsplit(url)
+    return (parts.scheme == "https" and parts.netloc.lower() == "product.suning.com"
+            and re.fullmatch(r"/[0-9]+/" + sku + r"\.html", parts.path) is not None)
+
+
+def official_reading(source, url):
+    domain = OFFICIAL.get(source)
+    if not domain or not safe_url(url) or not url.startswith("https://"):
+        return False
+    host = urlsplit(url).hostname
+    return host == domain or host.endswith("." + domain)
 
 
 def check_publication(item: dict[str, Any]) -> tuple[bool, list[str]]:
-    """Fail-closed publication gate; returns (ok, reasons)."""
-    reasons: list[str] = []
-    ac_type = str(item.get("ac_type") or "").strip()
-    if ac_type not in ("壁挂式", "立柜式"):
-        reasons.append(f"ac_type={ac_type or '未知'}（仅壁挂/立柜可发布）")
-    inverter = item.get("inverter")
-    if inverter is not True:
-        reasons.append(f"inverter={inverter}（定频/未知拒绝）")
+    reasons = []
+    kind = item.get("ac_type")
+    if kind not in ("壁挂式", "立柜式"):
+        reasons.append(f"ac_type={kind}（仅壁挂/立柜可发布）")
+    if item.get("inverter") is not True:
+        reasons.append("inverter 定频或未知")
     apf = parse_apf(item.get("apf"))
-    if apf is None:
-        reasons.append("apf 未知（fail closed）")
-    else:
-        floor = tier_apf_floor(ac_type, item.get("hp"))
-        if apf < floor:
-            reasons.append(f"apf={apf} < 及格线 {floor}")
-    # 节流装置/铜管排数非硬门槛，但必须带字段（unknown 允许，前端标注）
-    if "throttle_type" not in item:
-        item["throttle_type"] = "未知"
-    if "coil_rows" not in item:
-        item["coil_rows"] = "未知"
-    return (not reasons), reasons
+    if apf is None or apf < tier_apf_floor(kind):
+        reasons.append(f"apf={apf} 未知或低于 {tier_apf_floor(kind)}")
+    for key in (*HARD_FIELDS, "brand", "model"):
+        if key in (item.get("conflicts") or {}):
+            reasons.append(f"{key} 存在未核实差异")
+    for field in HARDWARE:
+        item.setdefault(field, "未知")
+    return not reasons, reasons
 
 
-def merge_group(identity: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Merge rows sharing one identity; evidence-ranked field union."""
-    merged: dict[str, Any] = {
-        "identity_key": identity,
-        "title": "",
-        "model": "",
-        "brand": "",
-        "source_count": len(rows),
-        "atomic_source_names": [],
-        "source_urls": [],
-        "source_ranks": [],
-        "evidence": {},
-    }
-    # 字段优先级：详情页数据 > 列表页数据 > 标题推断；同一字段取第一个非空
-    ranked_rows = sorted(
-        rows,
-        key=lambda r: (0 if r.get("detail_url") else 1),
-    )
-    for row in ranked_rows:
-        for key, value in row.items():
-            if key in ("source", "source_rank", "source_product_id", "source_url",
-                       "atomic_source_names", "source_category", "source_count"):
-                continue
-            if key in merged and merged[key] not in ("", None, [], {}):
-                continue
-            if value in ("", None, [], {}):
-                continue
-            merged[key] = value
-    # 品牌：取众数/首个非空
-    brands = [normalize_brand(r.get("brand")) for r in rows if r.get("brand")]
-    merged["brand"] = max(set(brands), key=brands.count) if brands else ""
-    # 来源聚合
-    seen_sources: list[str] = []
+def normalized_value(field, value):
+    if field == "apf":
+        return parse_apf(value)
+    if field == "inverter":
+        return value if isinstance(value, bool) else None
+    if field in ("indoor_weight", "outdoor_weight"):
+        match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(kg|千克|公斤|g|克)?", str(value).strip(), re.I)
+        if not match:
+            return None
+        weight = float(match[1]) / (1000 if (match[2] or "").lower() in ("g", "克") else 1)
+        return weight if math.isfinite(weight) and weight > 0 else None
+    if field in ("price", "cooling_capacity", "cooling_power", "heating_capacity", "heating_power", "air_flow"):
+        units = {"price": r"(?:元|CNY)?", "air_flow": r"(?:m[³3]/h)?"}.get(field, "(?:k?W)?")
+        match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(" + units + ")", str(value).strip(), re.I)
+        if not match:
+            return None
+        number = float(match[1]) * (1000 if match[2].lower() == "kw" else 1)
+        return number if math.isfinite(number) and number > 0 else None
+    normalizer = {"hp": normalize_hp, "energy_grade": normalize_energy_grade,
+                  "launch_date": normalize_launch_date}.get(field, _clean)
+    return normalizer(value)
+
+
+OFFICIAL_BRANDS = {"Gree": ("格力",), "Leader": ("统帅",), "MideaMall": ("美的", "华凌", "COLMO")}
+
+
+def resolve_reading(field, facts, identity, brand, previous_conflicts=()):
+    """Use the same arbitration at ingestion, incremental merge and publication."""
+    readings = {}
+    official = {}
+    for fact in facts:
+        value = normalized_value(field, fact.get("value"))
+        if value in (None, "", "未知"):
+            continue
+        source = fact.get("source")
+        readings.setdefault(value, fact)
+        if (brand in OFFICIAL_BRANDS.get(source, ()) and official_reading(source, fact.get("url"))
+                and normalize_model_identity(fact.get("model")) == identity):
+            official.setdefault(value, fact)
+    if len(official) == 1:
+        return (*next(iter(official.items())), [])
+    values = set(readings)
+    for old in previous_conflicts:
+        value = normalized_value(field, old)
+        if value not in (None, "", "未知"):
+            values.add(value)
+    unresolved = sorted(values, key=str) if len(values) > 1 else []
+    value, proof = next(iter(readings.items()), (None, {}))
+    return value, proof, unresolved
+
+
+def verified_hardware(field, fact, identity):
+    return (isinstance(fact, dict) and fact.get("value") in HARDWARE[field]
+            and safe_url(fact.get("url")) and bool(identity)
+            and normalize_model_identity(fact.get("model")) == identity)
+
+
+def reconcile_hardware(item, rows, cache=None):
+    """An unresolved disagreement survives remerge. Do not vote by URL count."""
+    identity = item["identity_key"]
+    rows = list(rows)
+    if cache:
+        rows.append(cache)
+    evidence, conflicts = {}, item.setdefault("conflicts", {})
+    for field, options in HARDWARE.items():
+        facts, values = [], set()
+        for row in rows:
+            values.update(v for v in row.get("conflicts", {}).get(field, []) if v in options)
+            fact = row.get("hardware_evidence", {}).get(field)
+            if "hardware_evidence" not in row or (not row["hardware_evidence"] and row.get("hardware_evidence_url")):
+                # Historical single-link format. Never transfer truncated keys to other variants.
+                url = row.get("hardware_evidence_url") or row.get("evidence_url")
+                model = row.get("model")
+                if (model and identity_of(row) == identity and
+                        row.get("final") is not False and not row.get("model_mismatch")):
+                    fact = {"model": model, "value": normalize_coil_rows(row.get(field)),
+                            "url": url, "checked_at": row.get("checked_at")}
+            if (row.get("identity_key") and not row.get("hardware_evidence") and
+                    row.get("model") and identity_of(row) == identity and row.get(field) in options):
+                # An unsupported contrary legacy claim warrants rechecking, never publication.
+                values.add(row[field])
+            if verified_hardware(field, fact, identity):
+                values.add(fact["value"])
+                facts.append(fact)
+        item[field] = "未知"
+        if len(values) > 1:
+            conflicts[field] = sorted(values)
+        elif facts and field not in conflicts:
+            chosen = max(facts, key=lambda f: (str(f.get("checked_at") or ""), f["url"]))
+            evidence[field] = {**chosen, "model": item["model"]}
+            item[field] = chosen["value"]
+        if facts:
+            item.setdefault("field_evidence", {})[field] = [
+                {**f, "source": "硬件核验", "raw": f.get("raw", f["value"])}
+                for f in { (f["value"], f["url"]): f for f in facts }.values()
+            ]
+    item["hardware_evidence"] = evidence
+    item.pop("hardware_evidence_url", None)
+    urls = {f["url"] for f in evidence.values()}
+    if len(urls) == 1:
+        item["hardware_evidence_url"] = urls.pop()
+
+
+def catalogue_brand(row):
+    """Recognize an explicit sub-brand on a retail card, not the manufacturer's byline."""
+    brand = normalize_brand(row.get("brand"))
+    title = str(row.get("title") or "")
+    if (brand == "海尔" and re.search("海尔(?:智家|出品)", title)
+            and ("统帅" in title or re.search("leader", title, re.I))):
+        return "统帅"
+    return brand
+
+
+def confirmed_catalogue_aliases(rows, baseline, identity):
+    """A parent name alone never aliases another brand. Require two separately
+    linked catalogue entries at the same provider and an independent exact
+    child-brand detail with the same rated capacity and power in the baseline.
+    """
+    child = (baseline or {}).get("brand")
+    parent = {"华凌": "美的", "统帅": "海尔"}.get(child)
+    if not parent:
+        return set()
+    slug = {"华凌": "wahin", "统帅": "tongshuai"}[child]
+    detail = baseline.get("detail_url", "")
+    if (baseline.get("brand_slug") != slug or identity_of(baseline) != identity
+            or not {"PConline", "ZOL"}.issubset(baseline.get("atomic_source_names", []))
+            or not re.fullmatch(r"https://product\.pconline\.com\.cn/air_condition/" + slug +
+                                r"/\d+_detail\.html", detail or "")):
+        return set()
+    urls = set(baseline.get("source_urls", []))
+    if detail.replace("_detail.html", ".html") not in urls:
+        return set()
+    matched = {child: set(), parent: set()}
     for row in rows:
-        for source in (row.get("atomic_source_names") or [row.get("source")]):
-            name = SOURCE_ALIASES.get(str(source).lower(), str(source))
-            if name and name not in seen_sources:
-                seen_sources.append(name)
-    merged["atomic_source_names"] = seen_sources
-    merged["source_urls"] = [r["source_url"] for r in rows if r.get("source_url")]
-    merged["source_ranks"] = [
-        {"source": SOURCE_ALIASES.get(str(r.get("source", "")).lower(), str(r.get("source", ""))),
-         "rank": r.get("source_rank")}
-        for r in rows if r.get("source_rank") is not None
-    ]
-    # 标题：品牌 + 型号（多源时用详情页确认的型号）
-    model = merged.get("model") or identity
-    brand = merged.get("brand") or ""
-    merged["title"] = f"{brand}{model}" if brand and not str(merged.get("title", "")).startswith(brand) else (merged.get("title") or f"{brand}{model}")
-    # 值归并（自发现自优化：P/匹、新一级能效/新一级、2排/双排、品牌别名）
-    if merged.get("brand"):
-        merged["brand"] = normalize_brand(merged["brand"])
-    for field, normalizer in (("hp", normalize_hp),
-                              ("energy_grade", normalize_energy_grade),
-                              ("coil_rows", normalize_coil_rows),
-                              ("launch_date", normalize_launch_date)):
-        if merged.get(field):
-            merged[field] = normalizer(merged[field])
+        name = catalogue_brand(row)
+        url = row.get("source_url")
+        if (name not in matched or row.get("source") != "ZOL" or identity_of(row) != identity
+                or normalize_model_identity(row.get("title")) != identity or name not in row["title"]
+                or url not in urls or not re.fullmatch(r"https://detail\.zol\.com\.cn/air-condition/index\d+\.shtml", url or "")):
+            continue
+        readings = row.get("zol_specs") or {}
+        for label, key in (("制冷量", "cooling_capacity"), ("制冷功率", "cooling_power")):
+            m = re.fullmatch(r"([0-9.]+)(?:\([0-9.]+-[0-9.]+\))?W", str(readings.get(label, "")).strip())
+            if not m or not baseline.get(key) or normalized_value(key, m[1]) != baseline[key]:
+                break
+        else:
+            matched[name].add(url)
+    return matched[parent] if len(matched[child]) == len(matched[parent]) == 1 and matched[child].isdisjoint(matched[parent]) else set()
+
+
+def merge_group(identity: str, rows: list[dict[str, Any]], baseline=None) -> dict[str, Any]:
+    """Resolve comparable readings. Preserve provenance even when the winner is official."""
+    def rank(row):
+        url = row.get("detail_url") or row.get("source_url")
+        return (not official_reading(canonical_source(row.get("source")), url),
+                not bool(row.get("detail_url")), str(url), str(row.get("model")),
+                json.dumps(row, ensure_ascii=False, sort_keys=True))
+
+    rows = sorted(rows, key=rank)
+    sources, urls, ranks, origins = set(), set(), [], []
+    observations, conflicts = {}, {}
+    aliases = confirmed_catalogue_aliases(rows, baseline, identity)
+    brands, brand_evidence = [], []
+    for row in rows:
+        if row.get("brand") in (None, "", "未知"):
+            continue
+        name = catalogue_brand(row)
+        if row.get("source") == "ZOL" and row.get("source_url") in aliases:
+            name = baseline["brand"]
+        brands.append(name)
+        if row.get("brand") != name:
+            brand_evidence.append({"source": row.get("source"), "raw": row["brand"],
+                                   "value": name, "url": row.get("source_url")})
+    brand = max(sorted(set(brands)), key=brands.count) if brands else ""
+    if len(set(brands)) > 1:
+        conflicts["brand"] = sorted(set(brands))
+    model = next((precise_model(r) for r in rows if identity_of(r) == identity), "")
+    merged = {"identity_key": identity, "model": model, "brand": brand,
+              "title": brand + str(model).removeprefix(brand), "conflicts": conflicts,
+              "field_evidence": observations, "brand_evidence": brand_evidence}
+    for row in rows:
+        if identity_of(row) != identity:
+            conflicts.setdefault("model", []).append(str(row.get("model", "")))
+        source = canonical_source(row.get("source"))
+        if not source:
+            continue
+        sources.add(source)
+        url = row.get("source_url") or row.get("detail_url")
+        if safe_url(url):
+            urls.add(url)
+        origins.append({"source": source, "url": url if safe_url(url) else "",
+                        "id": str(row.get("source_product_id") or row.get("sku_id") or ""),
+                        "channel": str(row.get("source_category") or "")})
+        if row.get("source_rank") is not None:
+            ranks.append({"source": source, "rank": row["source_rank"]})
+        detail = row.get("detail_url")
+        proof_url = detail if safe_url(detail) else url
+        fact_model = precise_model(row)
+        for field in FIELDS:
+            value = row.get(field)
+            if value in (None, "", "未知"):
+                continue
+            value = normalized_value(field, value)
+            if value is None:
+                continue
+            fact = {"source": source, "model": fact_model,
+                    "raw": row.get(field + "_raw", row[field]),
+                    "value": value, "url": proof_url if safe_url(proof_url) else "",
+                    "checked_at": row.get("checked_at") or row.get("crawled_at")}
+            bucket = observations.setdefault(field, [])
+            if fact not in bucket:
+                bucket.append(fact)
+        for key in ("brand_slug", "detail_url"):
+            if row.get(key):
+                merged.setdefault(key, row[key])
+    # Resolve *before* admission. Otherwise conflicting incoming reports can
+    # exclude an exact match whose historical official specification resolves it.
+    previous_conflicts = {}
+    if baseline:
+        old_brand = normalize_brand(baseline.get("brand"))
+        if identity_of(baseline) != identity or (brand and old_brand and brand != old_brand):
+            conflicts["model"] = ["历史型号或品牌不一致"]
+        else:
+            brand = brand or old_brand
+            merged["brand"] = brand
+            merged["title"] = brand + str(model).removeprefix(brand)
+            previous_conflicts = baseline.get("conflicts", {})
+            for field in FIELDS:
+                for fact in baseline.get("field_evidence", {}).get(field, []):
+                    if fact.get("model") and normalize_model_identity(fact["model"]) != identity:
+                        raise ValueError(f"mismatched baseline {field} evidence for {identity}")
+                    bucket = observations.setdefault(field, [])
+                    if fact not in bucket:
+                        bucket.append(fact)
+    for field, facts in observations.items():
+        chosen, proof, unresolved = resolve_reading(
+            field, facts, identity, brand, previous_conflicts.get(field, []))
+        if unresolved:
+            conflicts[field] = unresolved
+        if chosen is not None:
+            merged[field] = chosen
+            merged[field + "_raw"] = proof.get("raw", chosen)
+    merged.update(atomic_source_names=sorted(sources, key=SOURCE_ORDER.index),
+                  source_count=len(sources), source_urls=sorted(urls),
+                  source_ranks=ranks, source_records=origins)
+    reconcile_hardware(merged, rows)
     return merged
 
 
-def load_source_artifact(path: Path) -> list[dict[str, Any]]:
+def load_source_artifact(path: Path, retired=None) -> list[dict[str, Any]]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         print(f"artifact load failed {path}: {exc}")
         return []
     items = data.get("items") if isinstance(data, dict) else None
-    return items if isinstance(items, list) else []
+    if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+        return []
+    if retired is not None and data.get("suning_quarantine"):
+        if not all(row.get("source") == "Suning" for row in items):
+            raise ValueError("quarantine data from another source")
+        retired.extend(quarantine.entries(data["suning_quarantine"]))
+    for item in items:
+        item.setdefault("checked_at", item.get("scraped_at") or item.get("crawled_at"))
+    return items
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="AC merge and gate")
     parser.add_argument("artifacts", nargs="+", help="source artifact json files")
+    parser.add_argument("--baseline", type=Path, help="verified migrated baseline for exact-model gap updates")
     parser.add_argument("--output", required=True)
     parser.add_argument("--rejected-output", required=True)
     parser.add_argument("--min-source-records", type=int, default=50)
     args = parser.parse_args()
 
+    retired = quarantine.local_entries()
+    suning_inputs = []
     rows_by_source: dict[str, list[dict[str, Any]]] = {}
     for artifact_path in args.artifacts:
-        items = load_source_artifact(Path(artifact_path))
-        if not items:
-            print(f"WARNING: empty artifact {artifact_path}")
-            continue
-        source = str(items[0].get("source") or Path(artifact_path).stem)
-        rows_by_source[source] = items
-        print(f"{source}: {len(items)} records")
-
-    if len(rows_by_source) < 1:
-        print("FAIL: no usable source artifacts")
-        return 2
-    # 官方源（Leader/Gree/MideaMall 等官网）数据量天然少（官网在售产品数有限），
-    # 豁免 min-source-records——它们的价值是官方一手参数佐证
-    OFFICIAL_SOURCES = {"Leader", "Gree", "MideaMall"}
-    for source, items in rows_by_source.items():
-        if source in OFFICIAL_SOURCES:
-            continue
-        if len(items) < args.min_source_records:
-            print(f"FAIL: {source} only {len(items)} records "
-                  f"(< {args.min_source_records})")
+        items = load_source_artifact(Path(artifact_path), retired)
+        minimum = max(args.min_source_records, 50)
+        if len(items) < minimum:
+            print(f"FAIL: incomplete artifact {artifact_path}: {len(items)} < {minimum}")
             return 1
+        sources = {canonical_source(row.get("source")) for row in items}
+        if len(sources) != 1 or "" in sources:
+            print(f"FAIL: mixed or unknown sources in {artifact_path}")
+            return 1
+        source = sources.pop()
+        if source == "Suning" and any(not suning_sku_linked(row) for row in items):
+            print(f"FAIL: unverified Suning product link in {artifact_path}")
+            return 1
+        if source == "Suning":
+            suning_inputs.append(items)
+        rows_by_source.setdefault(source, []).extend(items)
+        print(f"{source} {artifact_path}: {len(items)} records")
 
+    prior = {}
+    baseline = json.loads(args.baseline.read_bytes()) if args.baseline else {}
+    retired = quarantine.entries(retired + quarantine.ledger(baseline))
+    for batch in suning_inputs:
+        usable = sum(not quarantine.revoked(identity_of(item), item["source_url"], retired,
+                                            str(item["source_product_id"])) for item in batch)
+        if usable < max(args.min_source_records, 50):
+            print(f"FAIL: only {usable} usable Suning rows after quarantine")
+            return 1
+    if args.baseline:
+        if not baseline.get("items"):
+            raise ValueError("empty published baseline")
+        for row in baseline["items"]:
+            old = quarantine.clean(row, retired)
+            key = identity_of(old)
+            if not key or old.get("identity_key") != key or not check_publication(dict(old))[0] or key in prior:
+                raise ValueError("invalid or ambiguous baseline, migrate before merging")
+            prior[key] = old
+    rejected = []
+    blocked = set()
     # 身份分组（型号归一）
     groups: dict[str, list[dict[str, Any]]] = {}
     unidentified: list[dict[str, Any]] = []
     for source, items in rows_by_source.items():
         for item in items:
-            identity = normalize_model_identity(
-                item.get("model") or item.get("title")
-            )
-            if not identity:
-                identity = normalize_model_identity(item.get("title"))
+            identity = identity_of(item)
+            raw_identity = normalize_model_identity(item.get("model_raw"))
+            if raw_identity and raw_identity != identity:
+                affected = {identity, raw_identity} & prior.keys()
+                blocked.update(affected)
+                rejected.append({"identity_key": identity, "conflicts": {"model": [identity, raw_identity]},
+                                 "source_urls": [item.get("source_url")], "reject_reasons": ["model mismatch"]})
+                continue
+            if source == "Suning" and quarantine.revoked(
+                    identity, item.get("source_url"), retired, str(item.get("source_product_id", ""))):
+                continue
             if not identity:
                 unidentified.append(item)
                 continue
@@ -401,22 +666,33 @@ def main() -> int:
             groups.setdefault(identity, []).append(item)
     print(f"identities: {len(groups)}, unidentified: {len(unidentified)}")
 
-    merged_items = [merge_group(identity, rows) for identity, rows in groups.items()]
-    merged_items.sort(key=lambda m: m["source_count"], reverse=True)
-
+    merged_items = [merge_group(key, rows, prior.get(key)) for key, rows in groups.items()]
+    merged_items.sort(key=lambda m: (-m["source_count"], m["identity_key"]))
     accepted: list[dict[str, Any]] = []
-    rejected: list[dict[str, Any]] = []
     for item in merged_items:
         ok, reasons = check_publication(item)
-        if ok:
+        for field in HARD_FIELDS:
+            if not any(safe_url(f.get("url")) and normalized_value(field, f.get("value")) == item.get(field)
+                       for f in item["field_evidence"].get(field, [])):
+                reasons.append(f"{field} 缺少对应来源")
+        if ok and not reasons:
             accepted.append(item)
         else:
             item["reject_reasons"] = reasons
             rejected.append(item)
+            if item["identity_key"] in prior:
+                blocked.add(item["identity_key"])
     print(f"accepted={len(accepted)} rejected={len(rejected)}")
+    rej = Path(args.rejected_output)
+    rej.parent.mkdir(parents=True, exist_ok=True)
+    rej.write_text(json.dumps({"count": len(rejected), "items": rejected, "blocked": sorted(blocked)},
+                              ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    if blocked or not accepted:
+        print(f"FAIL: {len(blocked)} published model conflicts, {len(accepted)} accepted")
+        return 1
 
     payload = {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
         "count": len(accepted),
         "sources": list(rows_by_source.keys()),
@@ -424,6 +700,8 @@ def main() -> int:
             "accepted": len(accepted),
             "rejected": len(rejected),
             "identities": len(groups),
+            "unidentified": len(unidentified),
+            "suning_quarantine": retired,
         },
         "items": accepted,
     }
@@ -431,17 +709,7 @@ def main() -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=1) + "\n",
                    encoding="utf-8")
-    rej = Path(args.rejected_output)
-    rej.parent.mkdir(parents=True, exist_ok=True)
-    rej.write_text(
-        json.dumps({"count": len(rejected), "items": rejected},
-                   ensure_ascii=False, indent=1) + "\n",
-        encoding="utf-8",
-    )
     print(f"candidate written: {out} ({len(accepted)} accepted)")
-    if not accepted:
-        print("FAIL: zero accepted records")
-        return 1
     return 0
 
 

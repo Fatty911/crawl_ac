@@ -2,9 +2,6 @@ name: Deploy Pages
 
 on:
   workflow_dispatch:
-  workflow_run:
-    workflows: ["Merge and Filter"]
-    types: [completed]
   release:
     types: [published]
 
@@ -20,10 +17,7 @@ concurrency:
 
 jobs:
   deploy:
-    if: >-
-      (github.event_name != 'release' || (github.event.release.tag_name != 'data-latest' && !startsWith(github.event.release.tag_name, 'cnb-data-'))) &&
-      (github.event_name == 'workflow_dispatch' ||
-      github.event.workflow_run.conclusion == 'success')
+    if: github.event_name == 'workflow_dispatch' || github.event.release.tag_name == 'data-latest'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment:
@@ -47,25 +41,14 @@ jobs:
 
       - name: Download latest verified Release
         run: |
-          mkdir -p release
-          python scripts/download_verified_release.py --repo "$GITHUB_REPOSITORY" \
-            --pattern ac-latest.json \
-            --dir release
+          python scripts/download_verified_release.py --repo "$GITHUB_REPOSITORY" --no-legacy --dir release
+          python scripts/prepare_cnb_pages.py --archive release/verified-site.zip --manifest release/manifest.json --site verified-site
 
       - name: Prepare Pages data
         run: |
-          if [ -f release/ac-latest.json ]; then
-            python scripts/prepare_pages_payload.py \
-              --input release/ac-latest.json \
-              --config config/filter_conditions.json \
-              --docs-dir docs
-          else
-            echo "no release data; skipping data preparation"
-          fi
-          # 缓存失效：app.js/styles.css 引用加部署版本号（CDN max-age=14400，旧 URL 自动过期）
           sed -i "s|__VERSION__|${{ github.run_id }}|g" docs/index.html
-          # 数据文件同样版本化（app.js 内 DATA_URL）
           sed -i "s|data/latest.json|data/latest.json?v=${{ github.run_id }}|g" docs/app.js
+          python scripts/prepare_pages_payload.py --input verified-site/data/latest.json --config config/filter_conditions.json --docs-dir docs
 
       - name: Configure Pages
         uses: actions/configure-pages@main
@@ -75,46 +58,20 @@ jobs:
         with:
           path: docs
 
+      - name: Refuse a superseded release
+        run: |
+          newest=$(python scripts/download_verified_release.py --repo "$GITHUB_REPOSITORY" --no-legacy --print-tag)
+          test "$newest" = "$(cat release/selected-release.txt)"
+
       - name: Deploy Pages
         id: deployment
         uses: actions/deploy-pages@main
 
-      - name: Verify deployed manifest
-        if: steps.deployment.outputs.page_url != ''
+      - name: Verify all deployed assets and rendered filters
         env:
-          MANIFEST_URL: ${{ steps.deployment.outputs.page_url }}data/manifest.json
-          EXPECTED_COUNT: ${{ env.EXPECTED_COUNT }}
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
         run: |
-          python - <<'PY'
-          import json, os, time, urllib.request
-          url = os.environ["MANIFEST_URL"]
-          # Cloudflare 拦截无 UA 的 urllib 请求（403）：必须带浏览器 UA
-          req = urllib.request.Request(url, headers={
-              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
-          })
-          # 部署后 CDN/Pages 传播有延迟：重试 8 次 × 10s
-          deployed = None
-          for attempt in range(1, 9):
-              try:
-                  with urllib.request.urlopen(req, timeout=60) as resp:
-                      deployed = json.loads(resp.read().decode("utf-8"))
-                  break
-              except Exception as exc:
-                  print(f"manifest fetch attempt {attempt} failed: {exc}")
-                  time.sleep(10)
-          if deployed is None:
-              raise SystemExit("deployed manifest unreachable after retries")
-          staged_path = "docs/data/manifest.json"
-          if not os.path.exists(staged_path):
-              print("no staged manifest (no release data); skip readback")
-              raise SystemExit(0)
-          with open(staged_path, encoding="utf-8") as handle:
-              staged = json.load(handle)
-          if deployed.get("generated_at") != staged.get("generated_at"):
-              raise SystemExit(
-                  "deployed manifest does not match staged release: "
-                  f"{deployed.get('generated_at')} vs {staged.get('generated_at')}"
-              )
-          print(f"deployed manifest verified: {deployed.get('count')} rows")
-          PY
+          python scripts/prepare_cnb_pages.py --site docs --verify-url "$PAGE_URL" --report readback.json
+          python -m pip install playwright
+          python -m playwright install --with-deps --only-shell chromium
+          python scripts/pages_verify.py --site docs --url "$PAGE_URL" --output verify_report.json

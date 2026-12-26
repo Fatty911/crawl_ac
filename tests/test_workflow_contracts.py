@@ -78,11 +78,11 @@ def test_merge_only_runs_for_successful_source_completion_or_manual_dispatch():
     assert names.index("Wait for sibling crawler artifacts") < names.index(
         "Download latest complete crawler artifacts"
     )
-    assert names.index("Create or update rolling data release") < names.index(
-        "Trigger Pages deployment"
-    )
-    trigger_step = steps[names.index("Trigger Pages deployment")]
-    assert "gh workflow run deploy-pages.yml --ref main" in trigger_step["run"]
+    publish = steps[names.index("Publish immutable release and trigger exact Pages deployment")]
+    assert "--workflow cnb-pages.yml" in publish["run"]
+    assert "--print-tag" in publish["run"]
+    assert "--clobber" not in publish["run"]
+    assert "--no-legacy" in steps[names.index("Download published baseline")]["run"]
     assert "secrets.ACTION_PAT || github.token" in workflow["jobs"]["merge"]["env"]["GH_TOKEN"]
 
 

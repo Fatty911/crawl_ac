@@ -44,102 +44,34 @@ Pages 中的每条数据都必须同时满足：
   节点本次运行内禁用并记入 `crawl_state/proxy_blacklist.json`，下次重新探测）；
 - 规则 `GEOIP,LAN,DIRECT + MATCH,PROXY`：中国站点一律走代理，绝不 DIRECT 绕过。
 
-## 数据流
+## 发布与补缺
 
-```text
-太平洋品牌最热门榜 ─► pconline-data-YYYYMMDD ─┐
-                                               ├─► 型号归一/证据合并
-ZOL 空调排行 ───────► zol-data-YYYYMMDD ───────┤
-                                               ├─► AI 硬件参数提取
-京东15日销量榜 ────► jd-data-YYYYMMDD ────────┤
-                                               ├─► 严格准入
-上次 Release 基线 ──► 保留 + 防缩小 ────────────┤
-                                               ├─► 审计 + 证据报告
-                                               └─► data-latest Release
-                                                         │
-                                                         └─► Pages SPA
-```
+CNB 每月 3 日、18 日跑常规增量，其余日期只补已识别的型号缺口。手动 api_trigger 可传 AC_MODE=gaps。共享代理选择器下各源串行采集，常规增量整轮采集上限 4200 秒，补缺 720 秒。每个源每小时最多尝试 24 个定向目标。详情为空或限流会记下失败原因与重试时间，成功写入详情后才推进完成状态。受阻或代理不可用时不直连。
 
-每个 crawler artifact 少于 50 行会立即失败。合并采用归一化空调型号身份键
-（KFR-XX.../...），`atomic_source_names` 将别名归一为 `PConline`/`ZOL`/`JD`。
-上次已发布且仍满足规则的机型会被保留，superset 校验阻止意外丢数，审计拦截
-来源整体回归。`scripts/validate_storage_policy.py` 做 fail-closed 护栏：
-运行时 `data/` 不得被 Git 跟踪，artifact 必须使用已登记前缀。
+正式产物逐份检查 50 条下限，含厂商源。两个京东入口分别验收，合并后计为同一独立来源。补缺前后按具体型号、来源及唯一归属的商品链接对比。没有新增有效链接、参数或撤销凭据的补缺轮次不更新发布包。苏宁商品编号与链接冲突时，隔离记录随发布包保留。防缩水检查只允许撤销对应的错误关联，仍保护原型号及其余来源。
 
-## 仓库结构
+型号保留 @、+ 变体、明确的套机代号和连写的 B1。B2、B3 机型的 APF 可能不同，独立核验。旧版合并过度的记录按原商品链接及仓内原始快照拆分，各变体分别验证。检查迁移记录中的 eligible 与 unverified 可追溯来源。相同型号不同来源的每项参数均保留原文与链接。硬性字段有分歧且无同款官网证据裁决时不接纳新候选。冲突涉及已发布型号时，整轮停止发布，诊断信息写入 rejected.json。历史合格型号和每款已核实来源受防缩水检查保护。
 
-- `scripts/crawl_pconline.py`：太平洋品牌"最热门"榜 + 完整参数页。
-- `scripts/crawl_zol.py`：ZOL 空调排行 + 参数页（代理环境解析目录后接入）。
-- `scripts/crawl_jd.py`：京东官方 15 日销量榜（服务端渲染 hotitem）+ 详情规格。
-- `scripts/node_rotator.py`：机场节点持续切换 + 运行时黑名单。
-- `scripts/ai_extract_hardware.py`：AI 联网查证铜管排数/节流装置（带证据 URL）。
-- `scripts/merge_data.py`：身份去重、来源归一、证据合并、发布准入。
-- `scripts/preserve_publish_baseline.py` / `scripts/verify_publish_superset.py`：
-  基线保留与防缩小。
-- `scripts/audit_pages_payload.py`：结构、资格、重复和来源回归审计。
-- `scripts/download_latest_crawler_artifact.py`：下载各源最新成功 artifact。
-- `scripts/analysis/merge_evidence_report.py`：合并证据统计。
-- `docs/`：无框架的响应式 Pages 单页应用。
-- `config/brands.json`：品牌清单；`config/filter_conditions.json`：筛选/排序单一配置源。
+硬件冲突、无法定位型号或缺证时显示未知。可在 CNB 手动触发常规增量时传 AC_HARDWARE_ENRICH=true。此模式需要已配置的免费 OpenCode 提供方，在代理下读取受支持的证据链接，要求返回可在原文定位且包含完整型号和明确用料的逐字段引文。每次最多 24 款、600 秒，不自动切换收费通道。GitHub Hardware Enrich 只生成待查报告。
 
 ## 本地开发
 
-```bash
-python -m venv .venv
-source .venv/bin/activate
+使用 Python 3.12、Node.js 与 Git。完整测试包括 Linux 文件描述符和符号链接检查，请在 Linux 验证。
+
+~~~bash
 python -m pip install -r requirements.txt pytest
 python -m pytest tests/ -v
-```
+python scripts/download_verified_release.py --repo Fatty911/crawl_ac --no-legacy --dir data/work/release
+python scripts/prepare_cnb_pages.py --archive data/work/release/verified-site.zip --manifest data/work/release/manifest.json --site data/work/previous --baseline-only
+python scripts/preserve_publish_baseline.py --rebuild --baseline data/work/previous/data/latest.json --cache crawl_state/hardware_cache.json --output data/work/current.json
+python scripts/verify_publish_superset.py --baseline data/work/previous/data/latest.json --candidate data/work/current.json
+python scripts/audit_pages_payload.py --payload data/work/current.json --baseline data/work/previous/data/latest.json
+python scripts/prepare_pages_payload.py --input data/work/current.json --docs-dir docs
+python -m http.server 8000 --bind 127.0.0.1 --directory docs
+~~~
 
-抓取原始数据（需机场节点环境变量 `PROXY_SUBSCRIPTIONS`）：
+在页面上可以按型号搜索、分组清空条件、比较参数来源和争议值、切换列及多级排序，并分别导出合格全集和当前筛选顺序的 CSV。未设定的区间不排除缺值，清空偏好不会放宽发布准入。
 
-```bash
-python scripts/crawl_pconline.py --output data/raw/pconline/latest.json
-python scripts/crawl_zol.py --output data/raw/zol/latest.json
-python scripts/crawl_jd.py --output data/raw/jd/latest.json
-```
+## 部署与验收
 
-合并和本地预览：
-
-```bash
-python scripts/merge_data.py \
-  data/raw/pconline/latest.json data/raw/zol/latest.json data/raw/jd/latest.json \
-  --output data/work/candidate.json --rejected-output data/work/rejected.json
-python scripts/prepare_pages_payload.py \
-  --input data/work/candidate.json --docs-dir docs
-python -m http.server 8000 --directory docs
-```
-
-访问 `http://localhost:8000`。不要直接用 `file://` 打开页面（浏览器会阻止
-`fetch()` 读取 JSON）。
-
-## Actions 与发布
-
-> 仓库配置将主流水线放在 `.cnb.yml`；GitHub `ci.yml` 的 CI job 为 `if: false`，远端运行状态本次未验证。
-
-- `crawl-pconline.yml`：太平洋热度榜（周一/每日定时 + 手动）。
-- `crawl-zol.yml` / `crawl-jd.yml`：ZOL/JD 排行（需机场节点，`--require-proxy`）。
-- `crawl-trigger.yml`：外部 cron-job.org 触发 + 北京时间窗口预算。
-- `merge-and-filter.yml`：任一爬虫成功后合并、AI 硬件提取、审计、滚动 Release、
-  触发 Pages。
-- `deploy-pages.yml`：从 `data-latest` Release 下载已审计 JSON，准备
-  `docs/data/latest.json` + `docs/data/manifest.json`，GitHub Pages 部署并回读
-  线上 manifest 核对。
-- `AI_Auto_Fix_Monitor.yml`：爬虫失败自动诊断（免费端点优先）→ 诊断 issue →
-  OpenCode Agent 生成修复补丁 → 验证应用，attempt-marker 防循环。
-- `single-source-repair.yml`：单源数据诊断报告。
-
-仓库需在 **Settings → Pages → Source** 选择 **GitHub Actions**。自定义域由
-`docs/CNAME` 声明为 `ac.jiucai.eu.org`，DNS 侧 CNAME 到 `fatty911.github.io`。
-
-工作流全部使用 action 的 `@main`，不 pin commit SHA。
-
-## 数据契约摘要
-
-Release 资产 `ac-latest.json` 顶层包含 `schema_version`、`generated_at`、
-`count`、`sources`、`items` 和 `pipeline`。每个 item 至少包含：
-`identity_key`、`title`、`brand`、`model`、`ac_type`、`inverter`、`apf`、
-`throttle_type`、`coil_rows`、`atomic_source_names`、`source_count`、
-`source_urls`、`source_ranks`。
-
-价格与库存随时会变化，站点仅提供结构化选购线索，最终信息以来源页面为准。
+GitHub Rebuild verified AC catalogue 手动流程从最新完整不可变包重算，无需启动采集。旧包只能用于迁移。新包在校验基线与当前分支后以唯一 cnb-data 标签发布，随后触发指定版本部署。CNB 负责采集及其他镜像。部署后逐站核对清单、样式、页面脚本、数据和筛选配置的文件长度和摘要，并用浏览器翻页检查实际命中的型号。历史发布资料可能缺少实测时间，不能将发布时刻当作商品当前库存或价格的保证。

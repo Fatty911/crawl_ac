@@ -82,6 +82,8 @@ def download_assets(api, release, patterns, destination):
         try:
             with opener.open(request, timeout=600) as response, partial.open('wb') as handle:
                 while block := response.read(1024 * 1024):
+                    if count + len(block) > asset['size']:
+                        raise ValueError(f'oversized Release asset: {name}')
                     handle.write(block)
                     digest.update(block)
                     count += len(block)

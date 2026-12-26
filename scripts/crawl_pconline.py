@@ -26,7 +26,6 @@ import json
 import os
 import random
 import re
-import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -44,14 +43,13 @@ try:
     from scripts.crawl_runtime import (
         Budget,
         Progress,
-        append_jsonl,
         human_delay,
         item_key,
         merge_new_items,
-        read_jsonl,
         rewrite_jsonl,
     )
     from scripts.node_rotator import make_rotator
+    from scripts.crawl_gap import DetailFailure, enrich_catalogue, gap_only, load_catalogue
 except ModuleNotFoundError:
     from crawler_utils import (
         absolute_url,
@@ -65,14 +63,13 @@ except ModuleNotFoundError:
     from crawl_runtime import (
         Budget,
         Progress,
-        append_jsonl,
         human_delay,
         item_key,
         merge_new_items,
-        read_jsonl,
         rewrite_jsonl,
     )
     from node_rotator import make_rotator
+    from crawl_gap import DetailFailure, enrich_catalogue, gap_only, load_catalogue
 
 BASE_URL = "https://product.pconline.com.cn"
 CATALOGUE_URL = f"{BASE_URL}/air_condition/{{brand}}/"
@@ -125,22 +122,24 @@ LIST_SPEC_FIELD_MAP = {
 
 def parse_ac_type(value: str) -> str:
     text = clean_text(value)
-    if "中央空调" in text or "风管机" in text:
+    if any(token in text for token in ("中央空调", "风管机", "吸顶", "天花机", "嵌入式")):
         return "中央空调"
-    if "柜" in text or "立式" in text or "圆柱" in text:
-        return "立柜式"
-    if "挂" in text or "壁挂" in text or "吸顶" in text:
-        return "壁挂式"
     if "移动" in text:
         return "移动空调"
+    if "挂" in text and "柜" in text:
+        return ""
+    if "柜" in text or "立式" in text or "圆柱" in text:
+        return "立柜式"
+    if "挂" in text or "壁挂" in text:
+        return "壁挂式"
     return text or ""
 
 
 def parse_inverter(value: str) -> bool | None:
     text = clean_text(value)
-    if "变频" in text:
+    if text in ("变频", "全直流变频", "直流变频", "交流变频"):
         return True
-    if "定频" in text:
+    if text in ("定频", "非变频"):
         return False
     return None
 
@@ -170,7 +169,8 @@ def parse_weight_kg(value: str) -> float | None:
 
 
 def parse_apf(value: str) -> float | None:
-    return parse_number(value)
+    text = clean_text(value)
+    return float(text) if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", text) else None
 
 
 def normalize_specs(specs: dict[str, str]) -> dict[str, Any]:
@@ -304,33 +304,22 @@ def enrich_item(session: Any, rotator: Any, item: dict[str, Any],
                 delay: float) -> dict[str, Any]:
     brand = item.get("brand_slug", "")
     product_id = item.get("source_product_id", "")
-    if not brand or not product_id:
-        return item
+    if not re.fullmatch(r"[\w-]+", str(brand)) or not str(product_id).isdecimal():
+        raise DetailFailure("invalid_sku")
     detail_url = f"{BASE_URL}/air_condition/{brand}/{product_id}_detail.html"
-    try:
-        if rotator and rotator.enabled:
-            node = rotator.rotate()
-        else:
-            node = None
-        detail, _final_url = get_html(
-            session, detail_url, encoding="gb18030", delay=delay
-        )
-        if rotator and rotator.enabled and node:
-            rotator.mark_success(node)
-        specs = parse_detail_specs(detail)
-        mapped = normalize_specs(specs)
-        if mapped.get("model") and mapped["model"] != item.get("model"):
-            item["model"] = mapped["model"]
-            item["title"] = f"{item.get('brand', '')}{mapped['model']}"
-        for key, value in mapped.items():
-            item[key] = value
-        item["detail_url"] = detail_url
-        item["evidence"] = {"detail_specs": detail_url}
-    except Exception as exc:
-        if rotator and rotator.enabled and node:
-            blocked = _looks_blocked(str(exc))
-            rotator.mark_failure(node, blocked=blocked)
-        print(f"enrich failed {product_id}: {type(exc).__name__}: {exc}")
+    detail, final_url = get_html(session, detail_url, encoding="gb18030", delay=delay)
+    if _looks_blocked(final_url) or "安全验证" in detail.get_text(" ", strip=True)[:400]:
+        raise DetailFailure("challenge")
+    if final_url.split("?")[0] != detail_url:
+        raise DetailFailure("model_mismatch")
+    mapped = normalize_specs(parse_detail_specs(detail))
+    if not any(mapped.get(k) for k in ("model_raw", "apf_raw", "energy_grade_raw")):
+        raise DetailFailure("empty")
+    if mapped.get("model"):
+        item["title"] = f"{item.get('brand', '')}{mapped['model']}"
+    item.update(mapped)
+    item["detail_url"] = detail_url
+    item["evidence"] = {"detail_specs": detail_url}
     return item
 
 
@@ -338,7 +327,7 @@ def _looks_blocked(message: str) -> bool:
     lowered = message.lower()
     return any(
         token in lowered
-        for token in ("503", "429", "403", "checking", "risk", "captcha")
+        for token in ("checking", "risk", "captcha")
     )
 
 
@@ -354,19 +343,14 @@ def crawl_brand(session: Any, rotator: Any, brand: str, brand_name: str,
             break
         url = f"{CATALOGUE_URL.format(brand=brand)}list.shtml" if page == 1 else _page_url(brand, page)
         try:
-            if rotator and rotator.enabled:
-                node = rotator.rotate()
-            else:
-                node = None
             html, final_url = get_html(
                 session, url, encoding="gb18030", delay=delay
             )
-            if rotator and rotator.enabled and node:
-                rotator.mark_success(node)
         except Exception as exc:
-            if rotator and rotator.enabled and node:
-                rotator.mark_failure(node, blocked=_looks_blocked(str(exc)))
             print(f"brand {brand} page {page} failed: {type(exc).__name__}: {exc}")
+            break
+        if rotator and (_looks_blocked(final_url) or "安全验证" in html.get_text(" ", strip=True)[:400]):
+            rotator.pause()
             break
         page_items = parse_list_page(html, page, brand, brand_name, session,
                                      rotator, delay)
@@ -379,7 +363,6 @@ def crawl_brand(session: Any, rotator: Any, brand: str, brand_name: str,
             print(f"brand {brand} page {page}: +{added} items (total {len(items)})")
         progress.current_page = page + 1
         progress.total_items = len(items)
-        progress.save(Path("crawl_state/pconline"))
         next_link = html.select_one(NEXT_PAGE_SELECTOR)
         if not next_link or not next_link.get("href"):
             progress.scan_complete = True
@@ -416,6 +399,7 @@ def main() -> int:
     parser.add_argument("--min-records", type=int, default=50)
     parser.add_argument("--progress-dir", default="crawl_state/pconline")
     args = parser.parse_args()
+    args.min_records = max(50, args.min_records)
 
     brands = load_brands(args.brands)
     if args.brand:
@@ -425,57 +409,49 @@ def main() -> int:
         print("no brands configured")
         return 2
 
+    progress_dir = Path(args.progress_dir)
+    progress = Progress.load(progress_dir)
+    if progress.pause_until > time.time():
+        print("source cooldown in effect")
+        return 10
     session = make_session()
     rotator = make_rotator()
     print(rotator.summary())
-    progress = Progress.load(Path(args.progress_dir))
     budget = Budget(args.time_budget)
+    targeted = gap_only()
+    scan = budget.scan_budget()
+    rotator.bind_session(session, scan)
     delay = human_delay(args.delay)
 
-    all_items: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for line in read_jsonl(Path(args.progress_dir) / "enriched.jsonl"):
-        key = item_key(line)
-        if key and key not in seen:
-            seen.add(key)
-            all_items.append(line)
-
-    for brand_cfg in brands:
-        if budget.expired():
-            print("time budget expired; stopping brand loop")
+    all_items = load_catalogue(progress_dir)
+    for index in range(progress.current_keyword, len(brands)):
+        if targeted or scan.expired() or rotator.paused:
             break
-        slug, name = brand_cfg["slug"], brand_cfg["name"]
-        print(f"=== brand: {name} ({slug}) ===")
-        brand_progress = Progress.load(Path(args.progress_dir))
-        brand_progress.current_page = 1
-        new_items = crawl_brand(
-            session, rotator, slug, name, brand_progress, budget,
-            delay, args.max_pages
-        )
-        for item in new_items:
-            key = item_key(item)
-            if key and key not in seen:
-                seen.add(key)
-                all_items.append(item)
-                append_jsonl(Path(args.progress_dir) / "items.jsonl", item)
-
-    # Enrichment pass (skips already-processed ids)
-    processed = set(progress.processed_ids)
-    for item in all_items:
-        if budget.expired():
+        slug, name = brands[index]["slug"], brands[index]["name"]
+        progress.current_keyword = index
+        progress.scan_complete = False
+        new_items = crawl_brand(session, rotator, slug, name, progress, scan, delay, args.max_pages)
+        for row in new_items:
+            row["checked_at"] = utc_now()
+        all_items, _ = merge_new_items(all_items, new_items, item_key)
+        rewrite_jsonl(progress_dir / "items.jsonl", all_items)
+        if progress.scan_complete or (args.max_pages and progress.current_page > args.max_pages):
+            progress.current_page = 1
+            progress.current_keyword = (index + 1) % len(brands)
+        progress.save(progress_dir)
+        if progress.current_keyword == index and not progress.scan_complete:
             break
-        product_id = str(item.get("source_product_id", ""))
-        if product_id and product_id in processed:
-            continue
-        item = enrich_item(session, rotator, item, delay)
-        if product_id:
-            processed.add(product_id)
-            progress.processed_ids = sorted(processed)
-            progress.save(Path(args.progress_dir))
-        append_jsonl(Path(args.progress_dir) / "enriched.jsonl", item)
+
+    def fetch_detail(item):
+        return enrich_item(session, rotator, item, delay)
 
     # Final artifact
+    rewrite_jsonl(progress_dir / "items.jsonl", all_items)
+    rotator.bind_session(session, budget)
+    detail_results = enrich_catalogue("PConline", all_items, progress_dir, progress,
+                                      budget, fetch_detail, rotator)
     payload = {
+        "detail_results": detail_results,
         "schema_version": "1.0",
         "generated_at": utc_now(),
         "source": "PConline",
@@ -483,6 +459,9 @@ def main() -> int:
         "count": len(all_items),
         "items": all_items,
     }
+    if len(all_items) < args.min_records:
+        print(f"FAIL: only {len(all_items)} records (< {args.min_records})")
+        return 1
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=1) + "\n",
@@ -490,10 +469,7 @@ def main() -> int:
     print(f"artifact written: {out} ({len(all_items)} items)")
     if rotator.enabled:
         rotator.save_stats()
-    if len(all_items) < args.min_records:
-        print(f"FAIL: only {len(all_items)} records (< {args.min_records})")
-        return 1
-    if budget.expired():
+    if budget.expired() or rotator.paused:
         print("PARTIAL: time budget expired; progress saved for resume (exit 10)")
         return 10
     return 0

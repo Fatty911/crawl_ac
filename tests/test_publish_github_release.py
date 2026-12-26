@@ -97,7 +97,8 @@ class ReleasePublisherTests(unittest.TestCase):
         self.assertNotIn(('get', 'data-latest'), events)
 
     def test_missing_token_fails_before_network(self):
-        with patch.dict(publisher.os.environ, {}, clear=True), patch.object(publisher.urllib.request, 'urlopen') as opened:
+        # Patching os.environ in-place discards empty Git config variables on Windows.
+        with patch.object(publisher.os, 'environ', {}), patch.object(publisher.urllib.request, 'urlopen') as opened:
             with self.assertRaises(ValueError): publisher.main(['--site-dir', str(self.site), '--repo', 'Fatty911/crawl-sim'])
             opened.assert_not_called()
 

@@ -22,6 +22,8 @@ def run_stage(script, *, enabled='true', bootstrap_rc='0', health_rc='0', token=
         for folder in ('site', 'docs'):
             (root / folder).mkdir()
             (root / folder / 'index.html').write_text('verified')
+        (root / "data/work").mkdir(parents=True)
+        (root / "data/work/inputs.json").write_text('["verified"]')
         marker = root / 'pushed.txt'
         env = dict(os.environ, CODEBERG_TOKEN=token, PROXY_TEST_ENABLED=enabled,
                    BOOTSTRAP_RC=bootstrap_rc, CODEBERG_HEALTH_RC=health_rc, PUSH_MARKER=marker.as_posix())

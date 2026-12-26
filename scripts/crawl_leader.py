@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""统帅（Leader）官网空调爬虫——curl 直连（官网 SSR + schema.org JSON-LD）。
+"""统帅（Leader）官网空调爬虫——订阅代理（官网 SSR + schema.org JSON-LD）。
 
 列表页 https://www.leader.com.cn/air-conditioners/ （SSR，含全部产品 shtml 链接）
 详情页 JSON-LD PropertyValue：匹数/能效等级/制冷量/制热量/功率/循环风量/尺寸等。
@@ -28,7 +28,7 @@ except ModuleNotFoundError:
 LIST_URL = "https://www.leader.com.cn/air-conditioners/"
 
 MODEL_RE = re.compile(
-    r"(KFRD?|KFD?|KF)\s*[-－]?\s*(\d{2,3})\s*([A-Z]{1,6})?\s*/\s*([0-9A-Za-zⅢⅣ()\-]{2,30})",
+    r"(KFRD?|KFD?|KF)\s*[-－]?\s*(\d{2,3})\s*([A-Z]{1,6})?\s*/\s*([0-9A-Za-zⅢⅣ()@+_.\-]{2,80})",
     re.IGNORECASE)
 
 
@@ -100,9 +100,9 @@ def map_specs(specs: dict[str, str], title: str) -> dict[str, Any]:
     if eg:
         item["energy_grade"] = eg
     inv = specs.get("变频/定频", "") or specs.get("变频", "")
-    if "变频" in inv:
+    if inv.strip() in ("变频", "直流变频", "全直流变频"):
         item["inverter"] = True
-    elif "定频" in inv:
+    elif inv.strip() in ("定频", "非变频"):
         item["inverter"] = False
     for src_key, dst_key in (
         ("制冷量", "cooling_capacity"), ("制热量", "heating_capacity"),
@@ -125,15 +125,17 @@ def main() -> int:
     parser.add_argument("--output", required=True)
     parser.add_argument("--time-budget", type=int, default=0)
     parser.add_argument("--delay", type=float, default=0.8)
-    parser.add_argument("--min-records", type=int, default=5)
+    parser.add_argument("--min-records", type=int, default=50)
     parser.add_argument("--max-detail", type=int, default=0,
                         help="max detail pages to fetch (0=all)")
     args = parser.parse_args()
+    args.min_records = max(50, args.min_records)
 
     session = make_session()
     rotator = make_rotator()
     print(rotator.summary())
     budget = Budget(args.time_budget)
+    rotator.bind_session(session, budget)
     delay = human_delay(args.delay)
 
     list_html = fetch(LIST_URL, session, delay)
@@ -143,7 +145,7 @@ def main() -> int:
     all_items: list[dict[str, Any]] = []
     seen: set[str] = set()
     for idx, url in enumerate(links):
-        if budget.expired():
+        if budget.expired() or rotator.paused:
             print("time budget expired, stop")
             break
         if args.max_detail and idx >= args.max_detail:
@@ -176,13 +178,13 @@ def main() -> int:
         "count": len(all_items),
         "items": all_items,
     }
+    if len(all_items) < args.min_records:
+        print(f"FAIL: only {len(all_items)} records (< {args.min_records})")
+        return 1
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     print(f"artifact written: {out} ({len(all_items)} items)")
-    if len(all_items) < args.min_records:
-        print(f"FAIL: only {len(all_items)} records (< {args.min_records})")
-        return 1
     return 0
 
 

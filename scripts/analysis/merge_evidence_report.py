@@ -11,7 +11,9 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from merge_data import normalize_model_identity  # noqa: E402
+from merge_data import (identity_of, parse_apf, tier_apf_floor,  # noqa: E402
+                        verified_hardware, HARDWARE)
+from analyze_single_source import analyze  # noqa: E402
 
 # 同义词候选检测字段（同一 identity 不同源写法差异）
 SYNONYM_FIELDS = ("hp", "energy_grade", "coil_rows", "throttle_type")
@@ -59,22 +61,18 @@ def main() -> int:
                 "source": source,
                 "count": len(rows),
                 "positive_evidence": {
-                    "numeric_keypad": sum(row.get("numeric_keypad") is True for row in rows),
-                    "keyboard_backlight": sum(row.get("keyboard_backlight") is True for row in rows),
-                    "allowed_cpu": sum(
-                        row.get("cpu_voltage_type")
-                        in {
-                            "standard_performance",
-                            "high_performance",
-                            "desktop_performance",
-                        }
-                        for row in rows
-                    ),
-                    "desktop_cpu_exception": sum(
-                        row.get("cpu_voltage_type") == "desktop_performance"
-                        for row in rows
-                    ),
+                    "model": sum(bool(identity_of(row)) for row in rows),
+                    "ac_type": sum(row.get("ac_type") in ("壁挂式", "立柜式") for row in rows),
+                    "inverter": sum(row.get("inverter") is True for row in rows),
+                    "apf": sum(parse_apf(row.get("apf")) is not None for row in rows),
+                    "apf_qualified": sum(row.get("ac_type") in ("壁挂式", "立柜式")
+                                         and (parse_apf(row.get("apf")) or 0) >= tier_apf_floor(row["ac_type"])
+                                         for row in rows),
+                    **{field: sum(bool(verified_hardware(field, (r.get("hardware_evidence") or {}).get(field),
+                                                         identity_of(r))) for r in rows)
+                       for field in HARDWARE},
                 },
+                "detail_results": payload.get("detail_results", {}) if isinstance(payload, dict) else {},
             }
         )
     merged = load(args.merged)
@@ -91,7 +89,7 @@ def main() -> int:
     raw_values: dict[str, dict[str, set]] = {}
     for raw_file in args.raw:
         for row in items(load(raw_file)):
-            mid = normalize_model_identity(row.get("model") or row.get("title"))
+            mid = identity_of(row)
             if not mid:
                 continue
             for field in SYNONYM_FIELDS:
@@ -108,8 +106,15 @@ def main() -> int:
                     "values": sorted(values),
                 })
     synonym_conflicts.sort(key=lambda c: (c["field"], c["identity"]))
+    gap_report = analyze(merged)
     report = {
         "raw": raw_summaries,
+        "verified_link_counts": gap_report["link_counts"],
+        "missing_by_source": gap_report["by_source"],
+        "conflicts_by_field": dict(Counter(k for row in items(merged) for k in (row.get("conflicts") or {}))),
+        "verified_hardware": {field: sum(bool(verified_hardware(
+            field, (r.get("hardware_evidence") or {}).get(field), identity_of(r))) for r in items(merged))
+            for field in HARDWARE},
         "published_count": len(items(merged)),
         "rejected_count": len(rejected),
         "multi_source_count": sum(
@@ -122,7 +127,7 @@ def main() -> int:
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(report, ensure_ascii=False))
+    print(json.dumps({k: v for k, v in report.items() if k != "synonym_conflicts"}, ensure_ascii=False))
     return 0
 
 

@@ -231,3 +231,32 @@ def test_pages_api_origin_is_upgraded_before_any_request():
     assert bridge.site_url("http://ac.jiucai.eu.org/") == "https://ac.jiucai.eu.org/"
     with pytest.raises(ValueError):
         bridge.site_url("http://ac.jiucai.eu.org.example.org/")
+
+
+def test_known_cdn_script_is_verified_in_addition_to_the_original_html(monkeypatch):
+    base = bridge.INSIGHTS_SITE
+    original = b"<body>\n<p>catalogue</p>\n</body>\n</html>\n"
+    expected = bridge.descriptor(original)
+    tag = b'<script src="https://static.cloudflareinsights.com/beacon.min.js/example"></script>'
+    monkeypatch.setattr(bridge, "INSIGHTS_SIZE", len(tag))
+    monkeypatch.setattr(bridge, "INSIGHTS_SHA256", hashlib.sha256(tag).hexdigest())
+    served = original.replace(b"</body>", tag + b"\n</body>")
+    assert bridge.verify_body(base, "index.html", original, expected) == "exact"
+    assert "pinned" in bridge.verify_body(base, "index.html", served, expected)
+    for bad in [served.replace(b"catalogue", b"catalogXx"), served.replace(b"example", b"changed"),
+                served.replace(tag, tag + tag), tag + b"\n" + original,
+                served.replace(b"</body>", b"!</body>")]:
+        with pytest.raises(ValueError):
+            bridge.verify_body(base, "index.html", bad, expected)
+    for site, name in [(base, "app.js"), (base + "other/", "index.html"),
+                       ("https://ac2.jiucai.eu.org/", "index.html")]:
+        with pytest.raises(ValueError):
+            bridge.verify_body(site, name, served, expected)
+    for response, accepted in [(served, True), (original, True), (served + b"!", False)]:
+        monkeypatch.setattr(bridge.urllib.request, "urlopen",
+                            lambda req, timeout: Response(req.full_url, response))
+        if accepted:
+            assert bridge.readback(base, "index.html", expected, float("inf"))
+        else:
+            with pytest.raises(ValueError):
+                bridge.readback(base, "index.html", expected, float("inf"))

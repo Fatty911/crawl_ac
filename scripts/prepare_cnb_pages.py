@@ -112,6 +112,31 @@ def site_url(url):
     return url.rstrip("/") + "/"
 
 
+# The custom domain's CDN inserts exactly one Cloudflare Insights script
+# before </body> for some clients. Pin the complete tag (including SRI and
+# attributes) observed on the deployed site. Any change requires fresh review.
+INSIGHTS_SITE = "https://ac.jiucai.eu.org/"
+INSIGHTS_SIZE = 366
+INSIGHTS_SHA256 = "5e88f85592bc8ec366a6097e7bc7685e6b12fcdfc5cc6b6bcf31ff0431f00f87"
+
+
+def verify_body(base, name, body, expected):
+    """Verify the unmodified release bytes and, separately, the exact CDN addition."""
+    if descriptor(body) == expected:
+        return "exact"
+    ending = b"\n</body>\n</html>\n"
+    if (base == INSIGHTS_SITE and name == "index.html" and body.endswith(ending)
+            and len(body) == expected["size"] + INSIGHTS_SIZE + 1):
+        start = len(body) - len(ending) - INSIGHTS_SIZE
+        tag = body[start:-len(ending)]
+        original = body[:start] + ending[1:]
+        if (start > 0 and body[start-1:start] == b"\n"
+                and hashlib.sha256(tag).hexdigest() == INSIGHTS_SHA256
+                and descriptor(original) == expected):
+            return "exact + pinned Cloudflare Insights"
+    raise ValueError(f"size or checksum mismatch: {name}")
+
+
 def readback(base, name, expected, deadline):
     url = base + ("" if name == "index.html" else name)
     request = urllib.request.Request(
@@ -120,21 +145,30 @@ def readback(base, name, expected, deadline):
                  "Cache-Control": "no-cache", "Pragma": "no-cache", "Accept-Encoding": "identity"},
     )
     size, digest = 0, hashlib.sha256()
+    inspect_html = base == INSIGHTS_SITE and name == "index.html" and expected["size"] < 256 * 1024
+    limit = expected["size"] + (INSIGHTS_SIZE + 1 if inspect_html else 0)
+    html = bytearray()
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("site readback deadline exceeded")
     with urllib.request.urlopen(request, timeout=min(20, remaining)) as response:
         if response.geturl().split("?")[0] != url:
             raise ValueError(f"unexpected redirect for {name}")
-        while block := response.read(min(256 * 1024, expected["size"] + 1 - size)):
+        while block := response.read(min(256 * 1024, limit + 1 - size)):
             if time.monotonic() > deadline:
                 raise TimeoutError("site readback deadline exceeded")
             size += len(block)
-            if size > expected["size"]:
+            if size > limit:
                 raise ValueError(f"oversized response: {name}")
-            digest.update(block)
+            if inspect_html:
+                html.extend(block)
+            else:
+                digest.update(block)
+    if inspect_html:
+        return verify_body(base, name, bytes(html), expected)
     if size != expected["size"] or digest.hexdigest() != expected["sha256"]:
         raise ValueError(f"size or checksum mismatch: {name}")
+    return "exact"
 
 
 def verify(site, page_url, attempts=12, interval=10):
@@ -145,9 +179,8 @@ def verify(site, page_url, attempts=12, interval=10):
     deadline = time.monotonic() + 240
     for attempt in range(1, attempts + 1):
         try:
-            for name, metadata in expected.items():
-                readback(base, name, metadata, deadline)
-            return {"ok": True, "attempts": attempt, "verified": expected}
+            modes = {name: readback(base, name, metadata, deadline) for name, metadata in expected.items()}
+            return {"ok": True, "attempts": attempt, "verified": expected, "verification": modes}
         except Exception as exc:
             error = str(exc)
             print(f"{base} readback attempt {attempt}/{attempts}: {error}")

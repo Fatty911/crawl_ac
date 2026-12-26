@@ -8,11 +8,11 @@ from pathlib import Path
 import re
 
 try:
-    from scripts.prepare_cnb_pages import site_url
-    from scripts.prepare_pages_payload import ASSETS, MANIFEST, check_quality, descriptor, require_valid, validate_site
+    from scripts.prepare_cnb_pages import site_url, verify_body
+    from scripts.prepare_pages_payload import ASSETS, MANIFEST, check_quality, require_valid, validate_site
 except ModuleNotFoundError:
-    from prepare_cnb_pages import site_url
-    from prepare_pages_payload import ASSETS, MANIFEST, check_quality, descriptor, require_valid, validate_site
+    from prepare_cnb_pages import site_url, verify_body
+    from prepare_pages_payload import ASSETS, MANIFEST, check_quality, require_valid, validate_site
 
 BASE_URL = "https://ac.jiucai.eu.org"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -101,8 +101,13 @@ def inspect(page, url, expected, expected_count, checks):
     for name in sorted(ASSETS):
         target = base + ("" if name == "index.html" else name)
         response = responses.get(target)
-        if not response or not response.ok or descriptor(response.body()) != manifest["assets"][name]:
+        if not response or not response.ok:
             raise ValueError(f"missing or stale browser asset: {name}")
+        try:
+            mode = verify_body(base, name, response.body(), manifest["assets"][name])
+        except ValueError as exc:
+            raise ValueError(f"missing or stale browser asset: {name}") from exc
+        checks.setdefault("verification", {})[name] = mode
     payload = responses[base + "data/latest.json"].json()
     require_valid(payload)
     total = len(payload["items"])

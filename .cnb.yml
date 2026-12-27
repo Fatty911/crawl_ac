@@ -22,26 +22,10 @@ main:
               apt-get install -y -qq --no-install-recommends nodejs npm
             fi
             node --version
-        - name: 推送代码到GitLab
-          script: |
-            if [ -z "$GITLAB_TOKEN" ]; then
-              echo "未配置 GITLAB_TOKEN：跳过 GitLab 镜像同步（多端镜像按仓配置，非必需）"
-            else
-              printf '#!/bin/sh\ncase "$1" in *sername*) echo oauth2;; *) printf "%%s" "$GITLAB_TOKEN";; esac\n' > /tmp/gl-askpass.sh
-              chmod +x /tmp/gl-askpass.sh
-              git remote remove gitlab 2>/dev/null || true
-              git remote add gitlab https://gitlab.com/xuerui911/crawl_ac.git
-              if GIT_ASKPASS=/tmp/gl-askpass.sh git push gitlab main --force-with-lease 2>&1 \
-                || GIT_ASKPASS=/tmp/gl-askpass.sh git push gitlab main 2>&1; then
-                echo "GITLAB_PUSH=done" >> _stage_context_.env
-              else
-                echo "⚠️ GitLab 镜像推送失败（不阻断主流水线；令牌无效或过期请在 GitLab 重新签发）"
-                echo "GITLAB_PUSH=failed" >> _stage_context_.env
-              fi
-              rm -f /tmp/gl-askpass.sh
-            fi
         - name: pytest
           script: |
+            set -e
+            git rev-parse --verify 'HEAD^{commit}' > _tested_head_.txt
             # PIPESTATUS 是 bash 数组，CNB runner 用 sh(dash) 执行 stage 脚本会 Bad substitution(127)。
             # POSIX 取法：子 shell 内把真实退出码落盘，`| tee` 保持 stdout 实时回显——
             # 直接重定向会让 stdout 静默，触发 CNB「10 分钟无输出强杀」（vps 仓已实证）。
@@ -62,9 +46,57 @@ main:
             fi
         - name: 治理校验
           script: |
+            set -e
             # 对齐 GitHub ci.yml:33 与 ci.yml:37-42
             python scripts/validate_storage_policy.py
             python scripts/validate_syntax.py .github/workflows/*.yml scripts/*.py docs/*.html docs/*.js docs/*.css
+        - name: 推送代码到GitLab
+          script: |
+            set +x
+            set -eu
+            if [ -z "${GITLAB_TOKEN:-}" ]; then
+              echo "未配置 GITLAB_TOKEN：跳过 GitLab 镜像同步"
+              echo "GITLAB_PUSH=skipped" >> _stage_context_.env
+              exit 0
+            fi
+            fail() {
+              echo "GITLAB_PUSH=failed" >> _stage_context_.env
+              echo "GitLab 镜像失败：$1" >&2
+              exit 1
+            }
+            target=$(cat _tested_head_.txt) || fail "缺少测试提交"
+            head=$(git rev-parse --verify 'HEAD^{commit}') || fail "无法识别 HEAD"
+            [ "$target" = "$head" ] || fail "测试后 HEAD 已变化"
+            url=https://gitlab.com/xuerui911/crawl_ac.git
+            ref=refs/heads/main
+            umask 077
+            ask=$(mktemp) || fail "无法创建临时认证程序"
+            trap 'rm -f "$ask"' EXIT
+            printf '#!/bin/sh\ncase "$1" in *sername*) echo oauth2;; *) printf "%%s" "$GITLAB_TOKEN";; esac\n' > "$ask"
+            chmod 700 "$ask"
+            gitlab() {
+              GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ask" git -c credential.helper= -c http.followRedirects=false "$@" 2>/dev/null
+            }
+            remote_head() {
+              result=$(gitlab ls-remote --exit-code --refs "$url" "$ref") || return 1
+              oid=${result%%[[:space:]]*}
+              case "$oid" in ''|*[!0-9a-f]*) return 1;; esac
+              [ "${#oid}" = "${#target}" ] && [ "$result" = "$(printf '%s\t%s' "$oid" "$ref")" ] || return 1
+              printf '%s\n' "$oid"
+            }
+            before=$(remote_head) || fail "无法取得唯一完整的 main 提交"
+            if [ "$before" != "$target" ]; then
+              shallow=$(git rev-parse --is-shallow-repository) || fail "无法确定历史深度"
+              if [ "$shallow" = true ]; then
+                GIT_TERMINAL_PROMPT=0 git fetch --no-tags --unshallow --no-recurse-submodules origin "$ref" >/dev/null 2>&1 || fail "无法补齐 CNB 历史"
+              fi
+              git merge-base --is-ancestor "$before" "$target" 2>/dev/null || fail "main 已分叉、领先或历史不完整"
+              gitlab push --no-follow-tags --no-recurse-submodules "$url" "$target:$ref" >/dev/null || fail "main 快进被拒绝"
+              after=$(remote_head) || fail "推送后无法读取 main"
+              [ "$after" = "$target" ] || fail "推送后 main 与测试提交不一致"
+            fi
+            echo "GitLab main 已核验 $target"
+            echo "GITLAB_PUSH=done" >> _stage_context_.env
   api_trigger:
     # 每日北京时间 03:30 定向补缺，3/18 日改为常规增量
     # 增量闭环：crawl_state 断点+hardware_cache 用 git add -f 回仓（对齐 GitHub crawl-jd.yml:125/140、hardware-enrich.yml:79）；

@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+import requests
 import yaml
 
 from scripts.generate_clash_config import ClashConfigGenerator
@@ -12,6 +13,115 @@ from scripts import setup_proxy_runtime
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def codeberg_probe(monkeypatch, tmp_path):
+    """Use the real selector and simulate only the local controller and target."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setattr(setup_proxy_runtime.time, "sleep", lambda _: None)
+    controller = "http://127.0.0.1:9090/proxies/PROXY"
+    selected, probes = [], []
+    state = {"nodes": ["BALANCE", "DIRECT", "a", "b", "c", "d"], "switch": 204, "replies": []}
+
+    def get(session, url, **kwargs):
+        assert session.trust_env is False
+        if url == controller:
+            assert kwargs == {"timeout": 5}
+            reply = mock.Mock(status_code=200)
+            reply.json.return_value = {"all": state["nodes"]}
+            return reply
+        assert url == "https://codeberg.org"
+        proxy = "http://127.0.0.1:7890"
+        assert kwargs == {"proxies": {"http": proxy, "https": proxy}, "timeout": 15,
+                          "allow_redirects": False, "stream": True}
+        probes.append((selected[-1], session))
+        result = state["replies"].pop(0)
+        if isinstance(result, Exception):
+            raise result
+        response = mock.MagicMock(status_code=result)
+        response.__enter__.return_value = response
+        return response
+
+    def put(session, url, **kwargs):
+        assert session.trust_env is False and url == controller and kwargs["timeout"] == 5
+        selected.append(kwargs["json"]["name"])
+        return mock.Mock(status_code=state["switch"])
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    monkeypatch.setattr(requests.Session, "put", put)
+    return state, selected, probes
+
+
+def test_codeberg_timeout_selects_next_node_in_a_fresh_tunnel(codeberg_probe):
+    state, selected, probes = codeberg_probe
+    state["replies"] = [requests.ReadTimeout(), 200]
+    assert setup_proxy_runtime.test_local_proxy(["https://codeberg.org"])
+    assert selected == ["a", "b"] == [node for node, _ in probes]
+    assert probes[0][1] is not probes[1][1]
+
+
+@pytest.mark.parametrize("reply", [301, 401, 402, 403, 407, 429, 451, 503,
+                                   requests.ConnectionError(), requests.exceptions.SSLError()])
+def test_codeberg_refusal_or_non_timeout_stops_immediately(codeberg_probe, reply):
+    state, selected, probes = codeberg_probe
+    state["replies"] = [reply, 200]
+    assert not setup_proxy_runtime.test_local_proxy(["https://codeberg.org"])
+    assert selected == ["a"] and len(probes) == 1
+
+
+@pytest.mark.parametrize("nodes,expected", [([], []), (["a"], ["a"]), (["a", "b", "c", "d"], ["a", "b", "c"])])
+def test_codeberg_timeout_budget_is_bounded_by_available_nodes(codeberg_probe, nodes, expected):
+    state, selected, probes = codeberg_probe
+    state.update(nodes=nodes, replies=[requests.ConnectTimeout() for _ in expected])
+    assert not setup_proxy_runtime.test_local_proxy(["https://codeberg.org"], max_retries=100)
+    assert selected == expected == [node for node, _ in probes]
+
+
+def test_codeberg_controller_switch_failure_never_sends_target_request(codeberg_probe):
+    state, selected, probes = codeberg_probe
+    state["switch"] = 500
+    assert not setup_proxy_runtime.test_local_proxy(["https://codeberg.org"])
+    assert selected == ["a"] and not probes
+
+
+def test_codeberg_requires_proxy_even_without_explicit_flag(tmp_path, monkeypatch):
+    env = tmp_path / "env"
+    monkeypatch.setattr(sys, "argv", ["setup_proxy_runtime.py", "--github-env", str(env),
+                                       "--test-url", "https://codeberg.org"])
+    monkeypatch.delenv("PROXY_SUBSCRIPTIONS", raising=False)
+    assert setup_proxy_runtime.main() == 2
+    assert "PROXY_ENABLED=false" in env.read_text(encoding="utf-8")
+
+
+def test_other_targets_retain_original_probe_and_retry():
+    url = "https://www.jd.com/"
+    with mock.patch.object(setup_proxy_runtime, "NodeRotator") as selector, \
+            mock.patch.object(requests.Session, "get", side_effect=[requests.Timeout(), mock.Mock(status_code=200)]) as get:
+        assert setup_proxy_runtime.test_local_proxy([url], retry_delay=0)
+    selector.assert_not_called()
+    assert get.call_count == 2
+    assert all(call.args == (url,) for call in get.call_args_list)
+
+
+@pytest.mark.parametrize("codeberg", [True, False])
+def test_codeberg_does_not_enable_parallel_background_checks(tmp_path, codeberg):
+    config = tmp_path / "config.yml"
+    nodes = [{"name": "a", "server": "example.test", "type": "vless", "port": 443,
+              "reality-opts": {"short-id": "0088"}}]
+    setup_proxy_runtime.write_runtime_files(tmp_path / "proxies.json", config, [], [], nodes,
+                                            "https://codeberg.org/", codeberg_probe=codeberg)
+    runtime = yaml.safe_load(config.read_text(encoding="utf-8"))
+    assert "MATCH,PROXY" in runtime["rules"]
+    assert runtime["mixed-port"] == 7890
+    assert "short-id: '0088'" in config.read_text(encoding="utf-8")
+    if codeberg:
+        assert runtime["rules"][0] == "DOMAIN,codeberg.org,PROXY"
+        assert runtime["proxy-groups"] == [{"name": "PROXY", "type": "select", "proxies": ["a"]}]
+    else:
+        assert runtime["proxy-groups"][0]["proxies"] == ["BALANCE", "a"]
+        assert runtime["proxy-groups"][1]["health-check"]["enable"]
 
 
 def test_proxy_secret_is_not_printed_outside_github_actions(capsys):

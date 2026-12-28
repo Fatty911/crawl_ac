@@ -24,6 +24,8 @@ def run_stage(script, *, enabled='true', bootstrap_rc='0', health_rc='0', token=
             (root / folder / 'index.html').write_text('verified')
         (root / "data/work").mkdir(parents=True)
         (root / "data/work/inputs.json").write_text('["verified"]')
+        (root / "data/work/mirror").mkdir()
+        (root / "data/work/mirror/codeberg").write_text("cnb-data-example")
         marker = root / 'pushed.txt'
         env = dict(os.environ, CODEBERG_TOKEN=token, PROXY_TEST_ENABLED=enabled,
                    BOOTSTRAP_RC=bootstrap_rc, CODEBERG_HEALTH_RC=health_rc, PUSH_MARKER=marker.as_posix())
@@ -32,6 +34,12 @@ def run_stage(script, *, enabled='true', bootstrap_rc='0', health_rc='0', token=
         script = script.replace('/tmp/cb-askpass.sh', (root / 'askpass.sh').as_posix())
         mocks = '''
         python() {
+          if [ "$1" = scripts/download_verified_release.py ]; then echo cnb-data-example; return 0; fi
+          if [ "$1" = scripts/publish_codeberg_pages.py ]; then
+            [ "$4" = --tag ] && [ "$5" = cnb-data-example ] || return 77
+            printf '%s' "$HTTPS_PROXY" > "$PUSH_MARKER"
+            return 0
+          fi
           [ "$BOOTSTRAP_RC" = 0 ] || return "$BOOTSTRAP_RC"
           target=""
           while [ "$#" -gt 0 ]; do
@@ -63,8 +71,10 @@ def run_stage(script, *, enabled='true', bootstrap_rc='0', health_rc='0', token=
 
 def test_codeberg_push_uses_validated_proxy():
     scripts = list(codeberg_scripts())
-    assert scripts
+    assert len(scripts) == 3
     for script in scripts:
+        assert "--force" not in script
+        assert "--require-proxy" in script
         assert '--test-url https://codeberg.org' in script
         result, proxy = run_stage(script)
         assert result.returncode == 0, result.stderr

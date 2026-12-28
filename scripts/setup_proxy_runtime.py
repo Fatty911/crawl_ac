@@ -19,11 +19,14 @@ from typing import Any
 from urllib.parse import urlparse
 
 import requests
+import yaml
 
 try:
-    from scripts.generate_clash_config import ClashConfigGenerator, redact_url
+    from scripts.generate_clash_config import ClashConfigGenerator, QuotedSafeDumper, redact_url
+    from scripts.node_rotator import NodeRotator
 except ModuleNotFoundError:
-    from generate_clash_config import ClashConfigGenerator, redact_url
+    from generate_clash_config import ClashConfigGenerator, QuotedSafeDumper, redact_url
+    from node_rotator import NodeRotator
 
 
 MIHOMO_API = "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
@@ -222,6 +225,8 @@ def write_runtime_files(
     excluded: list[str],
     proxies: list[dict[str, Any]],
     health_check_url: str = "https://www.baidu.com/",
+    *,
+    codeberg_probe: bool = False,
 ) -> None:
     proxy_config.parent.mkdir(parents=True, exist_ok=True)
     proxy_config.write_text(
@@ -237,12 +242,19 @@ def write_runtime_files(
         encoding="utf-8",
     )
     generator = ClashConfigGenerator(str(clash_config))
-    generator.save_config(
-        generator.generate_config_from_proxies(
-            proxies, health_check_url=health_check_url
-        ),
-        str(clash_config),
-    )
+    config = generator.generate_config_from_proxies(proxies, health_check_url=health_check_url)
+    if codeberg_probe:
+        # BALANCE otherwise launches its own periodic target checks outside the
+        # bounded probe. Leave the successful node selected for curl and Git.
+        data = yaml.safe_load(config)
+        selector = next(group for group in data["proxy-groups"] if group["name"] == "PROXY")
+        selector["proxies"] = [name for name in selector["proxies"] if name != "BALANCE"]
+        data["proxy-groups"] = [selector]
+        data["rules"].insert(0, "DOMAIN,codeberg.org,PROXY")
+        # Restore the generator's explicit string quoting for Reality short IDs.
+        config = yaml.dump(generator._sanitize(data), Dumper=QuotedSafeDumper,
+                           allow_unicode=True, sort_keys=False)
+    generator.save_config(config, str(clash_config))
 
 
 def wait_for_controller(timeout: int = 30) -> bool:
@@ -263,16 +275,57 @@ def wait_for_controller(timeout: int = 30) -> bool:
     return False
 
 
+def _probe_codeberg(url: str, proxies: dict[str, str], max_retries: int, retry_delay: int) -> bool:
+    # This is the bootstrap step: make_rotator() would require the GITHUB_ENV
+    # variables that can only be exported after the probe succeeds.
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or parsed.netloc.lower() not in ("codeberg.org", "codeberg.org:443"):
+        return False
+    rotator = NodeRotator(controller="http://127.0.0.1:9090", group="PROXY")
+    nodes = rotator.discover_nodes()
+    attempts = min(max_retries, 3, len(set(nodes)))
+    for attempt in range(1, attempts + 1):
+        try:
+            node = rotator.rotate()
+        except RuntimeError:
+            print("Codeberg proxy selector unavailable")
+            return False
+        try:
+            # Never reuse a tunnel opened before the selector changed.
+            with requests.Session() as probe:
+                probe.trust_env = False
+                with probe.get(url, proxies=proxies, timeout=15, allow_redirects=False, stream=True) as response:
+                    status = response.status_code
+                    rotator.observe(node, status)
+                    print(f"proxy target health: codeberg.org HTTP {status} attempt={attempt}")
+                    return 200 <= status < 300
+        except requests.Timeout:
+            rotator.mark_failure(node)
+            print(f"proxy target health: codeberg.org timeout attempt={attempt}")
+            if attempt < attempts:
+                time.sleep(min(retry_delay, 5))
+        except requests.RequestException as exc:
+            print(f"proxy target health: codeberg.org {type(exc).__name__} attempt={attempt}")
+            return False
+    return False
+
+
 def test_local_proxy(
     urls: list[str], max_retries: int = 3, retry_delay: int = 5
 ) -> bool:
-    session = requests.Session()
-    session.trust_env = False
+    session = None
     proxies = {
         "http": "http://127.0.0.1:7890",
         "https": "http://127.0.0.1:7890",
     }
     for url in urls:
+        if urlparse(url).hostname == "codeberg.org":
+            if not _probe_codeberg(url, proxies, max_retries, retry_delay):
+                return False
+            continue
+        if session is None:
+            session = requests.Session()
+            session.trust_env = False
         healthy = False
         for attempt in range(1, max_retries + 1):
             try:
@@ -325,6 +378,9 @@ def main() -> int:
         append_github_env(args.github_env, PROXY_ENV_DISABLED)
         print("crawler proxy environment cleared for GitHub transfer")
         return 0
+    codeberg_probe = any(urlparse(url).hostname == "codeberg.org" for url in args.test_url)
+    if codeberg_probe:
+        args.require_proxy = True
     subscriptions, excluded = parse_proxy_secret(
         os.getenv("PROXY_SUBSCRIPTIONS", "")
     )
@@ -346,7 +402,8 @@ def main() -> int:
         else "https://www.baidu.com/",
     )
     write_runtime_files(
-        proxy_config, clash_config, subscriptions, excluded, proxies, health_check_url
+        proxy_config, clash_config, subscriptions, excluded, proxies, health_check_url,
+        codeberg_probe=codeberg_probe,
     )
     mihomo = find_mihomo(Path(args.bin_dir)) or download_mihomo(
         Path(args.bin_dir)

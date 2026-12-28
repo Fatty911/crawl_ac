@@ -6,8 +6,6 @@ main:
   push:
     - docker:
         image: python:3.11
-      env:
-        GITLAB_TOKEN: ${GITLAB_TOKEN}
       imports:
         - https://cnb.cool/xuerui911-mirror/crawl-secrets/-/blob/main/env.yml
       stages:
@@ -54,8 +52,9 @@ main:
           script: |
             set +x
             set -eu
-            if [ -z "${GITLAB_TOKEN:-}" ]; then
-              echo "未配置 GITLAB_TOKEN：跳过 GitLab 镜像同步"
+            # 只接受安全上下文实际注入的凭据。分开拼写占位符，避免模板提前替换。
+            if [ -z "${GITLAB_TOKEN:-}" ] || [ "$GITLAB_TOKEN" = '$''{GITLAB_TOKEN}' ]; then
+              echo "未配置 GITLAB_TOKEN 或占位符未展开：跳过 GitLab 镜像同步"
               echo "GITLAB_PUSH=skipped" >> _stage_context_.env
               exit 0
             fi
@@ -70,15 +69,45 @@ main:
             url=https://gitlab.com/xuerui911/crawl_ac.git
             ref=refs/heads/main
             umask 077
-            ask=$(mktemp) || fail "无法创建临时认证程序"
-            trap 'rm -f "$ask"' EXIT
+            tmp=$(mktemp -d) || fail "无法创建临时认证目录"
+            ask="$tmp/ask"
+            trap 'rm -f "$ask" "$tmp/out" "$tmp/err"; rmdir "$tmp"' EXIT
             printf '#!/bin/sh\ncase "$1" in *sername*) echo oauth2;; *) printf "%%s" "$GITLAB_TOKEN";; esac\n' > "$ask"
             chmod 700 "$ask"
             gitlab() {
-              GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ask" git -c credential.helper= -c http.followRedirects=false "$@" 2>/dev/null
+              attempt=1
+              while :; do
+                if LC_ALL=C GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$ask" \
+                  GIT_HTTP_LOW_SPEED_LIMIT=1 GIT_HTTP_LOW_SPEED_TIME=30 \
+                  git -c credential.helper= -c http.followRedirects=false "$@" > "$tmp/out" 2> "$tmp/err"; then
+                  return 0
+                else
+                  rc=$?
+                fi
+                # 只输出固定分类。服务端的原始响应可能含凭据，禁止回显。
+                if [ "$1" = ls-remote ] && [ "$rc" = 2 ]; then
+                  reason="远端 main 不存在"
+                elif grep -Eiq 'authentication failed|access denied|permission denied|not allowed|could not read (username|password)|error: (401|403)' "$tmp/err"; then
+                  reason="认证或权限失败"
+                elif grep -Eiq 'could not resolve|failed to connect|timed out|connection (reset|refused)|network is unreachable|temporary failure|error: (429|50[0234])' "$tmp/err"; then
+                  reason="网络或服务暂不可用"
+                  # 仅重试读取，写入失败时远端状态不确定，停止并报告。
+                  if [ "$1" = ls-remote ] && [ "$attempt" -lt 3 ]; then
+                    sleep "$((attempt * 2))"
+                    attempt=$((attempt + 1))
+                    continue
+                  fi
+                else
+                  reason="Git 操作失败"
+                fi
+                echo "GitLab $1：$reason" >&2
+                return 1
+              done
             }
             remote_head() {
-              result=$(gitlab ls-remote --exit-code --refs "$url" "$ref") || return 1
+              gitlab ls-remote --exit-code --refs "$url" "$ref" || return 1
+              result=$(cat "$tmp/out") || return 1
+              [ -n "$result" ] || { echo "GitLab main 查询结果为空" >&2; return 1; }
               oid=${result%%[[:space:]]*}
               case "$oid" in ''|*[!0-9a-f]*) return 1;; esac
               [ "${#oid}" = "${#target}" ] && [ "$result" = "$(printf '%s\t%s' "$oid" "$ref")" ] || return 1
@@ -97,6 +126,58 @@ main:
             fi
             echo "GitLab main 已核验 $target"
             echo "GITLAB_PUSH=done" >> _stage_context_.env
+  api_trigger_mirrors:
+    - docker:
+        image: python:3.12
+      imports:
+        - https://cnb.cool/xuerui911-mirror/crawl-secrets/-/blob/main/env.yml
+      timeout: 25m
+      stages:
+        - name: 只读核对最新发布包与主站
+          script: |
+            set -e
+            python -m pip install --disable-pip-version-check -r requirements.txt
+            python scripts/mirror_verified_site.py plan
+        - name: 追平Cloudflare
+          image: node:22
+          script: |
+            set -e
+            [ -s data/work/mirror/cloudflare ] || exit 0
+            if ! command -v python3 >/dev/null 2>&1; then
+              apt-get update -qq
+              apt-get install -y -qq python3
+            fi
+            python3 scripts/mirror_verified_site.py cloudflare
+        - name: 发布到Codeberg Pages
+          script: |
+            [ -s data/work/mirror/codeberg ] || exit 0
+            if [ -z "$CODEBERG_TOKEN" ]; then
+              echo "未注入 CODEBERG_TOKEN：本流水线经 imports 引用 xuerui911-mirror/crawl-secrets env.yml，请检查该私仓。"
+              exit 1
+            fi
+            set -e
+            tag=$(cat data/work/mirror/codeberg)
+            # Codeberg blocks shared CNB egress; validate a fresh proxy before push.
+            pkill -x mihomo || true
+            unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+            : > /tmp/codeberg-proxy.env
+            python scripts/setup_proxy_runtime.py --github-env /tmp/codeberg-proxy.env --require-proxy --test-url https://codeberg.org
+            sed 's/^\([A-Za-z_][A-Za-z0-9_]*\)=/export \1=/' /tmp/codeberg-proxy.env > /tmp/codeberg-proxy.sh
+            . /tmp/codeberg-proxy.sh
+            if [ "${PROXY_ENABLED:-false}" != "true" ] || [ -z "${HTTPS_PROXY:-}" ]; then
+              echo "Codeberg proxy unavailable; refusing direct push"
+              exit 1
+            fi
+            curl --fail --silent --show-error --location --proxy "$HTTPS_PROXY" --connect-timeout 20 --max-time 60 https://codeberg.org -o /dev/null
+            git config user.email "xuerui911@gmail.com"
+            git config user.name "Fatty911"
+            python scripts/publish_codeberg_pages.py --site data/work/mirror/site --tag "$tag"
+        - name: 逐站回读站点与最新版本
+          script: |
+            set -e
+            python scripts/mirror_verified_site.py confirm
+            python scripts/prepare_cnb_pages.py --site data/work/mirror/site --verify-url https://ac2.jiucai.eu.org --verify-url https://crawl-ac.pages.dev --verify-url https://ac3.jiucai.eu.org --report readback.json
+            python scripts/mirror_verified_site.py confirm
   api_trigger:
     # 每日北京时间 03:30 定向补缺，3/18 日改为常规增量
     # 增量闭环：crawl_state 断点+hardware_cache 用 git add -f 回仓（对齐 GitHub crawl-jd.yml:125/140、hardware-enrich.yml:79）；
@@ -259,11 +340,12 @@ main:
               exit 1
             fi
             set -e
+            tag=$(python scripts/download_verified_release.py --repo Fatty911/crawl_ac --no-legacy --print-tag)
             # Codeberg blocks shared CNB egress; validate a fresh proxy before push.
             pkill -x mihomo || true
             unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
             : > /tmp/codeberg-proxy.env
-            python scripts/setup_proxy_runtime.py --github-env /tmp/codeberg-proxy.env --test-url https://codeberg.org
+            python scripts/setup_proxy_runtime.py --github-env /tmp/codeberg-proxy.env --require-proxy --test-url https://codeberg.org
             sed 's/^\([A-Za-z_][A-Za-z0-9_]*\)=/export \1=/' /tmp/codeberg-proxy.env > /tmp/codeberg-proxy.sh
             . /tmp/codeberg-proxy.sh
             if [ "${PROXY_ENABLED:-false}" != "true" ] || [ -z "${HTTPS_PROXY:-}" ]; then
@@ -271,21 +353,9 @@ main:
               exit 1
             fi
             curl --fail --silent --show-error --location --proxy "$HTTPS_PROXY" --connect-timeout 20 --max-time 60 https://codeberg.org -o /dev/null
-            W=$(mktemp -d)
-            cp -r docs/. "$W/"
-            printf '%s\n' 'ac3.jiucai.eu.org' > "$W/.domains"
-            cd "$W"
-            git init -q -b pages
             git config user.email "xuerui911@gmail.com"
             git config user.name "Fatty911"
-            git add -A
-            git commit -qm "pages: crawl publish $(date +%Y%m%d%H%M%S)"
-            printf '#!/bin/sh\ncase "$1" in *sername*) echo xuerui911;; *) printf "%%s" "$CODEBERG_TOKEN";; esac\n' > /tmp/cb-askpass.sh
-            chmod +x /tmp/cb-askpass.sh
-            GIT_ASKPASS=/tmp/cb-askpass.sh git push -q --force "https://codeberg.org/xuerui911/crawl-ac.git" pages:pages
-            rm -f /tmp/cb-askpass.sh
-            rm -rf "$W"
-
+            python scripts/publish_codeberg_pages.py --site docs --tag "$tag"
         - name: 回推增量状态
           script: |
             set -e
@@ -593,11 +663,12 @@ main:
               exit 1
             fi
             set -e
+            tag=$(python scripts/download_verified_release.py --repo Fatty911/crawl_ac --no-legacy --print-tag)
             # Codeberg blocks shared CNB egress; validate a fresh proxy before push.
             pkill -x mihomo || true
             unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
             : > /tmp/codeberg-proxy.env
-            python scripts/setup_proxy_runtime.py --github-env /tmp/codeberg-proxy.env --test-url https://codeberg.org
+            python scripts/setup_proxy_runtime.py --github-env /tmp/codeberg-proxy.env --require-proxy --test-url https://codeberg.org
             sed 's/^\([A-Za-z_][A-Za-z0-9_]*\)=/export \1=/' /tmp/codeberg-proxy.env > /tmp/codeberg-proxy.sh
             . /tmp/codeberg-proxy.sh
             if [ "${PROXY_ENABLED:-false}" != "true" ] || [ -z "${HTTPS_PROXY:-}" ]; then
@@ -605,20 +676,9 @@ main:
               exit 1
             fi
             curl --fail --silent --show-error --location --proxy "$HTTPS_PROXY" --connect-timeout 20 --max-time 60 https://codeberg.org -o /dev/null
-            W=$(mktemp -d)
-            cp -r docs/. "$W/"
-            printf '%s\n' 'ac3.jiucai.eu.org' > "$W/.domains"
-            cd "$W"
-            git init -q -b pages
             git config user.email "xuerui911@gmail.com"
             git config user.name "Fatty911"
-            git add -A
-            git commit -qm "pages: crawl publish $(date +%Y%m%d%H%M%S)"
-            printf '#!/bin/sh\ncase "$1" in *sername*) echo xuerui911;; *) printf "%%s" "$CODEBERG_TOKEN";; esac\n' > /tmp/cb-askpass.sh
-            chmod +x /tmp/cb-askpass.sh
-            GIT_ASKPASS=/tmp/cb-askpass.sh git push -q --force "https://codeberg.org/xuerui911/crawl-ac.git" pages:pages
-            rm -f /tmp/cb-askpass.sh
-            rm -rf "$W"
+            python scripts/publish_codeberg_pages.py --site docs --tag "$tag"
         - name: 回推增量状态
           script: |
             set -e

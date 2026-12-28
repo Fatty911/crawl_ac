@@ -21,6 +21,6 @@ AWS 上传并核对原始批次后立即触发 CNB api_trigger，指定源提交
 部署路径为 `/opt/crawl-ac`。每次部署固定审核后的 GitHub main 提交，在目录下的 `PRODUCER` 保存完整提交号。采集及平台代码不一致时停止，升级时同步更新这份只读目录。由 systemd 从专用凭据文件载入订阅和构建权限，预先安装系统账户 crawl-ac、独立浏览器与 Mihomo 二进制。控制服务在 StateDirectory 中建立工作目录，将 scripts 和 config 链接到只读部署目录。仅首次从已核对的 crawl_state 初始化持久断点。独立账户可写入本次批次与断点，不能修改代码或补抓计划。
 
 - `crawl-ac-aws.timer` 只负责白天唤醒。自动采集错过窗口后不会补跑。
-- 手动执行 `systemctl start crawl-ac-aws@gaps.service` 或 `crawl-ac-aws@regular.service`。上午 09:00–12:00 和下午 14:00–18:00 需预留整轮时间，当天已经执行则跳过。
-- `/var/lib/crawl-ac/dispatch.json` 保存派发状态和成功回执。确认未受理后，用 `systemctl start crawl-ac-aws@retry.service` 重发同批次。受理状态不明时按清单摘要查 CNB 构建标题和提交，不能盲重试。
+- 手动执行 `systemctl start crawl-ac-aws@gaps` 或 `systemctl start crawl-ac-aws@regular`。上午 09:00–12:00 和下午 14:00–18:00 需预留整轮时间，当天已经执行则跳过。
+- `/var/lib/crawl-ac/dispatch.json` 保存派发状态和成功回执。确认未受理后，用 `systemctl start crawl-ac-aws@retry` 重发同批次。受理状态不明时按清单摘要查 CNB 构建标题和提交，不能盲重试。
 - CNB 收到 `AC_RAW_ID` 与 `AC_RAW_SHA256` 后读取对应草稿，最多接受 16 小时内的完整批次。收件后没有增量时，现有站点保持原样。

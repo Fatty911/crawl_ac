@@ -78,7 +78,7 @@ def acquire(mode, directory):
     return files, gap
 
 
-def process(files, gap):
+def process(files, gap, finished):
     """Only the CI consumer can merge verified source files into a candidate."""
     marker = Path("data/work/inputs.json")
     marker.unlink(missing_ok=True)
@@ -100,7 +100,7 @@ def process(files, gap):
             return
     subprocess.run([sys.executable, "scripts/merge_data.py", *files, "--baseline", "baseline/current.json",
                     "--output", "data/work/candidate.json", "--rejected-output", "data/work/rejected.json",
-                    "--min-source-records", "50"], check=True)
+                    "--min-source-records", "50", *(["--gap-finished", str(finished)] if gap else [])], check=True)
     if gap and not new_retirements:
         old = {item["identity_key"]: item for item in previous["items"]}
         new = json.loads(Path("data/work/candidate.json").read_bytes())["items"]

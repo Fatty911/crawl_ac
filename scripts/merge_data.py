@@ -326,6 +326,9 @@ def check_publication(item: dict[str, Any]) -> tuple[bool, list[str]]:
 
 
 def normalized_value(field, value):
+    if field == "ac_type" and re.fullmatch(r"立柜式\((?:圆柱式设计|普通形状)\)",
+                                            unicodedata.normalize("NFKC", str(value)).strip()):
+        return "立柜式"
     if field == "apf":
         return parse_apf(value)
     if field == "inverter":
@@ -592,6 +595,30 @@ def load_source_artifact(path: Path, retired=None) -> list[dict[str, Any]]:
     return items
 
 
+def gap_observations(items, source, plan, finished, verified):
+    """A complete catalogue is a transport snapshot, not a batch of fresh readings."""
+    if type(verified) is not int or verified < 0 or verified > 24:
+        raise ValueError("invalid verified gap count")
+    expected = {r["identity_key"] for r in plan["gaps"] if source in r["missing_sources"]}
+    fresh = []
+    for item in items:
+        stamp = item.get("checked_at")
+        if not isinstance(stamp, str) or not stamp.endswith("Z"):
+            continue
+        observed = int(datetime.fromisoformat(stamp[:-1] + "+00:00").timestamp())
+        if observed > finished:
+            raise ValueError("future observation")
+        # No targeted run can exceed the AWS worker's 780 second lifetime.
+        if finished - observed <= 780:
+            if identity_of(item) not in expected:
+                raise ValueError("fresh observation outside the requested source gaps")
+            fresh.append(item)
+    if len(fresh) != verified:
+        raise ValueError("gap timestamps disagree with the source receipt")
+    print(f"{source}: {len(fresh)} new gap observations from {len(items)} validated rows")
+    return fresh
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="AC merge and gate")
     parser.add_argument("artifacts", nargs="+", help="source artifact json files")
@@ -599,7 +626,17 @@ def main() -> int:
     parser.add_argument("--output", required=True)
     parser.add_argument("--rejected-output", required=True)
     parser.add_argument("--min-source-records", type=int, default=50)
+    parser.add_argument("--gap-finished", type=int)
     args = parser.parse_args()
+    plan = None
+    if args.gap_finished is not None:
+        if not args.baseline:
+            raise ValueError("gap processing needs a verified baseline")
+        if __package__:
+            from .analyze_single_source import analyze
+        else:
+            from analyze_single_source import analyze
+        plan = analyze(json.loads(args.baseline.read_bytes()))
 
     retired = quarantine.local_entries()
     suning_inputs = []
@@ -620,8 +657,12 @@ def main() -> int:
             return 1
         if source == "Suning":
             suning_inputs.append(items)
-        rows_by_source.setdefault(source, []).extend(items)
         print(f"{source} {artifact_path}: {len(items)} records")
+        if plan is not None:
+            doc = json.loads(Path(artifact_path).read_bytes())
+            items = gap_observations(items, source, plan, args.gap_finished,
+                                     doc["detail_results"]["gap_verified"])
+        rows_by_source.setdefault(source, []).extend(items)
 
     prior = {}
     baseline = json.loads(args.baseline.read_bytes()) if args.baseline else {}
@@ -687,6 +728,12 @@ def main() -> int:
     rej.parent.mkdir(parents=True, exist_ok=True)
     rej.write_text(json.dumps({"count": len(rejected), "items": rejected, "blocked": sorted(blocked)},
                               ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    retirement_only = (plan is not None and not any(rows_by_source.values())
+                       and any(r not in quarantine.ledger(baseline) for r in retired))
+    if retirement_only:
+        # A revoked Suning link can be the only change. Reuse only already
+        # admitted rows, cleaned and rechecked above, never stale catalogue data.
+        accepted = list(prior.values())
     if blocked or not accepted:
         print(f"FAIL: {len(blocked)} published model conflicts, {len(accepted)} accepted")
         return 1

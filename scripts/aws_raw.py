@@ -92,14 +92,31 @@ def live_head(api):
     return api.request("GET", "/git/ref/heads/main")["object"]["sha"]
 
 
-def consume(api, release_id, digest, head, baseline, now):
+def producer_for_retry(api, head, requested):
+    """Explicit replay of the immediately preceding batch after a consumer-only fix."""
+    if not requested:
+        return head
+    require(re.fullmatch("[0-9a-f]{40}", requested), "invalid producer revision")
+    change = api.request("GET", "/commits/" + head)
+    allowed = {"scripts/merge_data.py", "scripts/collect_sources.py", "scripts/aws_raw.py",
+               "tests/test_aws_handoff.py"}
+    require(change["sha"] == head and [p["sha"] for p in change["parents"]] == [requested]
+            and 0 < len(change["files"]) <= len(allowed)
+            and all(f["status"] == "modified" and f["filename"] in allowed for f in change["files"]),
+            "unrelated producer or processing change")
+    print("Explicit raw replay", requested, "consumer", head)
+    return requested
+
+
+def consume(api, release_id, digest, head, baseline, now, replay=None):
     marker = WORK / "inputs.json"
     marker.unlink(missing_ok=True)
     require(re.fullmatch("[1-9][0-9]{0,15}", release_id) and re.fullmatch("[0-9a-f]{64}", digest),
             "missing AWS batch identity")
     require(live_head(api) == head, "CNB checkout differs from GitHub main")
     release = api.request("GET", "/releases/" + release_id)
-    assets = verify_release(release, head, digest)
+    producer = producer_for_retry(api, head, replay)
+    assets = verify_release(release, producer, digest)
     destination = WORK / ("aws-" + digest)
     destination.mkdir(parents=True, exist_ok=False)
     download_assets(api, release, [INDEX], destination)
@@ -112,7 +129,7 @@ def consume(api, release_id, digest, head, baseline, now):
         select_release(api, tag, allow_legacy=False)
         print("Already published", tag)
         return
-    validate(index, head, baseline, now)
+    validate(index, producer, baseline, now)
     files = index["assets"]
     if not files:
         needs = json.loads((WORK / "gap-plan.json").read_bytes())["by_source"]
@@ -122,7 +139,7 @@ def consume(api, release_id, digest, head, baseline, now):
     download_assets(api, release, list(files), destination)
     for name, expected in files.items():
         require(source_info(name, (destination / name).read_bytes()) == expected, "source mismatch")
-    collect_sources.process([destination / name for name in files], index["mode"] == "gaps")
+    collect_sources.process([destination / name for name in files], index["mode"] == "gaps", index["finished"])
     print("Verified AWS batch", release_id, digest, "sources", list(files))
 
 
@@ -135,7 +152,7 @@ def main():
     baseline = BASE.read_text().strip()
     if sys.argv[1:] == ["consume"]:
         consume(api, os.environ["AC_RAW_ID"], digest, head, baseline,
-                int(datetime.now(timezone.utc).timestamp()))
+                int(datetime.now(timezone.utc).timestamp()), os.getenv("AC_REPLAY_PRODUCER"))
     elif sys.argv[1:] == ["check-publish"]:
         require(re.fullmatch("[0-9a-f]{64}", digest) and live_head(api) == head and
                 select_release(api, allow_legacy=False)["tag_name"] == baseline, "publication superseded")

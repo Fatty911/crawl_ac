@@ -159,14 +159,14 @@ main:
             pkill -x mihomo || true
             unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
             : > /tmp/codeberg-proxy.env
-            python scripts/setup_proxy_runtime.py --github-env /tmp/codeberg-proxy.env --require-proxy --test-url https://codeberg.org
+            python scripts/setup_proxy_runtime.py --github-env /tmp/codeberg-proxy.env --require-proxy --test-url https://codeberg.org/api/v1/version
             sed 's/^\([A-Za-z_][A-Za-z0-9_]*\)=/export \1=/' /tmp/codeberg-proxy.env > /tmp/codeberg-proxy.sh
             . /tmp/codeberg-proxy.sh
             if [ "${PROXY_ENABLED:-false}" != "true" ] || [ -z "${HTTPS_PROXY:-}" ]; then
               echo "Codeberg proxy unavailable; refusing direct push"
               exit 1
             fi
-            curl --http1.1 --fail --silent --show-error --proxy "$HTTPS_PROXY" --connect-timeout 20 --max-time 60 https://codeberg.org -o /dev/null
+            curl --http1.1 --fail --silent --show-error --proxy "$HTTPS_PROXY" --connect-timeout 20 --max-time 60 https://codeberg.org/api/v1/version -o /dev/null
             git config user.email "xuerui911@gmail.com"
             git config user.name "Fatty911"
             python scripts/publish_codeberg_pages.py --site data/work/mirror/site --tag "$tag"
@@ -293,14 +293,14 @@ main:
             pkill -x mihomo || true
             unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
             : > /tmp/codeberg-proxy.env
-            python scripts/setup_proxy_runtime.py --github-env /tmp/codeberg-proxy.env --require-proxy --test-url https://codeberg.org
+            python scripts/setup_proxy_runtime.py --github-env /tmp/codeberg-proxy.env --require-proxy --test-url https://codeberg.org/api/v1/version
             sed 's/^\([A-Za-z_][A-Za-z0-9_]*\)=/export \1=/' /tmp/codeberg-proxy.env > /tmp/codeberg-proxy.sh
             . /tmp/codeberg-proxy.sh
             if [ "${PROXY_ENABLED:-false}" != "true" ] || [ -z "${HTTPS_PROXY:-}" ]; then
               echo "Codeberg proxy unavailable; refusing direct push"
               exit 1
             fi
-            curl --http1.1 --fail --silent --show-error --proxy "$HTTPS_PROXY" --connect-timeout 20 --max-time 60 https://codeberg.org -o /dev/null
+            curl --http1.1 --fail --silent --show-error --proxy "$HTTPS_PROXY" --connect-timeout 20 --max-time 60 https://codeberg.org/api/v1/version -o /dev/null
             git config user.email "xuerui911@gmail.com"
             git config user.name "Fatty911"
             python scripts/publish_codeberg_pages.py --site docs --tag "$tag"

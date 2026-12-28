@@ -75,7 +75,9 @@ def test_codeberg_push_uses_validated_proxy():
     for script in scripts:
         assert "--force" not in script
         assert "--require-proxy" in script
-        assert '--test-url https://codeberg.org' in script
+        assert "--test-url https://codeberg.org/api/v1/version" in script
+        assert "https://codeberg.org/api/v1/version -o /dev/null" in script
+        assert "curl --http1.1 --fail" in script
         result, proxy = run_stage(script)
         assert result.returncode == 0, result.stderr
         assert proxy == 'http://127.0.0.1:7890'

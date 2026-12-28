@@ -1,0 +1,23 @@
+[Unit]
+Description=AC source collection and verified CNB dispatch (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/crawl-ac
+ExecStart=/usr/bin/python3 -B -m scripts.aws_pipeline %i
+LoadCredential=build:/etc/crawl-ac/build
+BindReadOnlyPaths=/root/.config/gh:/run/crawl-ac-gh
+Environment=GH_CONFIG_DIR=/run/crawl-ac-gh
+ProtectHome=yes
+ProtectSystem=strict
+StateDirectory=crawl-ac
+StateDirectoryMode=0711
+ReadWritePaths=/var/lib/crawl-ac
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+TimeoutStartSec=95min
+MemoryMax=650M
+TasksMax=32

@@ -29,7 +29,7 @@ def baseline_stages():
 
 def test_all_baseline_entrypoints_require_latest_complete_immutable_release():
     stages = baseline_stages()
-    assert len(stages) == 2
+    assert len(stages) == 1
     for stage in stages:
         script = stage["script"]
         assert f"download_verified_release.py --repo {REPO} --no-legacy" in script
@@ -64,14 +64,14 @@ def exercise_baseline(tmp_path, count, index):
     return process, target, encoded
 
 
-@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("index", [0])
 def test_verified_baseline_preserves_full_payload_bytes_and_identity(tmp_path, index):
     process, target, expected = exercise_baseline(tmp_path, MINIMUM, index)
     assert process.returncode == 0, process.stderr
     assert target.read_bytes() == expected
 
 
-@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("index", [0])
 def test_empty_or_undersized_verified_baseline_fails_instead_of_using_old_data(tmp_path, index):
     process, target, _ = exercise_baseline(tmp_path, MINIMUM - 1, index)
     assert process.returncode != 0
@@ -79,9 +79,10 @@ def test_empty_or_undersized_verified_baseline_fails_instead_of_using_old_data(t
     assert not target.exists()
 
 
-def test_mirrors_are_checked_on_success_for_manual_and_scheduled_publications():
+def test_mirrors_are_checked_after_event_publication():
     branches = yaml.safe_load((ROOT / ".cnb.yml").read_text(encoding="utf-8"))["main"]
-    for event in ("api_trigger", "crontab: 30 3 * * *"):
+    assert not any(k.startswith("crontab:") for k in branches)
+    for event in ("api_trigger",):
         pipeline = branches[event][0]
         stages = pipeline["stages"]
         names = [stage["name"] for stage in stages]

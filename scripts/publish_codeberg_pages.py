@@ -78,7 +78,7 @@ def git(cwd, *args, network=False):
                http_proxy=PROXY, https_proxy=PROXY, no_proxy="")
     if network:
         env.update(CODEBERG_TOKEN=os.environ["CODEBERG_TOKEN"], GIT_ASKPASS=str(cwd.parent / "askpass"))
-    command = ["git", "-c", "http.proxy=" + PROXY, "-c", "remote.origin.proxy=" + PROXY,
+    command = ["git", "-c", "http.version=HTTP/1.1", "-c", "http.proxy=" + PROXY, "-c", "remote.origin.proxy=" + PROXY,
                "-c", "http." + REMOTE + ".proxy=" + PROXY,
                "-c", "http." + REMOTE + ".followRedirects=false", "-c", "http." + REMOTE + ".sslVerify=true",
                "-c", "http.followRedirects=false", "-c", "credential.helper=",

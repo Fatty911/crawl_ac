@@ -264,7 +264,12 @@ class NodeRotator:
 
 
 def required_proxy(explicit=None):
-    proxy = "http://127.0.0.1:7890"
+    if os.getenv("AC_AWS_COLLECTOR") == "1":
+        if CONTROLLER != "http://127.0.0.1:49090" or PROXY_GROUP != "PROXY":
+            raise RuntimeError("unexpected AWS proxy controller")
+        proxy = "http://127.0.0.1:47890"
+    else:
+        proxy = "http://127.0.0.1:7890"
     if (os.environ.get("PROXY_ENABLED") != "true" or (explicit and explicit != proxy)
             or any(os.environ.get(name) != proxy for name in ("HTTP_PROXY", "HTTPS_PROXY"))):
         raise RuntimeError("required subscription proxy is not configured")

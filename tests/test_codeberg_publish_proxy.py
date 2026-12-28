@@ -71,7 +71,7 @@ def run_stage(script, *, enabled='true', bootstrap_rc='0', health_rc='0', token=
 
 def test_codeberg_push_uses_validated_proxy():
     scripts = list(codeberg_scripts())
-    assert len(scripts) == 3
+    assert len(scripts) == 2
     for script in scripts:
         assert "--force" not in script
         assert "--require-proxy" in script

@@ -1,0 +1,12 @@
+[Unit]
+Description=AC acquisition during Beijing working hours
+
+[Timer]
+OnCalendar=*-*-* 09:30:00 Asia/Shanghai
+RandomizedDelaySec=10min
+AccuracySec=10s
+Persistent=false
+Unit=crawl-ac-aws@auto.service
+
+[Install]
+WantedBy=timers.target

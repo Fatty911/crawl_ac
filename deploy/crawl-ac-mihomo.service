@@ -1,0 +1,21 @@
+[Unit]
+Description=Private AC subscription selector
+After=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+WorkingDirectory=/opt/crawl-ac
+LoadCredential=subscriptions:/etc/crawl-ac/subscriptions
+RuntimeDirectory=crawl-ac-mihomo
+RuntimeDirectoryMode=0700
+ExecStartPre=/usr/bin/python3 -B -m scripts.aws_collect proxy
+ExecStart=/opt/crawl-ac-runtime/mihomo -d /run/crawl-ac-mihomo -f /run/crawl-ac-mihomo/config.yaml
+UMask=0077
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+NoNewPrivileges=yes
+MemoryMax=450M
+TimeoutStartSec=130s
+RuntimeMaxSec=80min

@@ -1,12 +1,10 @@
-"""Serial CNB acquisition: one Mihomo selector, bounded source processes."""
-import argparse
+"""Serial AWS acquisition: one Mihomo selector, bounded source processes."""
 from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import time
 
 if __package__:
@@ -44,10 +42,10 @@ def acquire(mode, directory):
         budget = {source: seconds for source, seconds in GAPS.items() if needs[names[source]]}
         if not budget:
             print("No gaps. Keep the current publication.")
-            return
+            return [], gap
     env = dict(os.environ, AC_GAP_PLAN=str(plan), AC_GAP_ONLY=str(int(gap)), AC_GAP_HOURLY_LIMIT="24")
     deadline = time.monotonic() + (720 if gap else 4200)
-    files, added, retired = [], 0, []
+    files = []
     for source, seconds in budget.items():
         left = int(deadline - time.monotonic())
         if left <= 15:
@@ -59,7 +57,7 @@ def acquire(mode, directory):
         if source == "jd_tower":
             command += ["--rank-ids", "687338,3842154,686932,680925,687754,3842156,1883785,687312"]
         if source in ("gree", "midea"):
-            command += ["--proxy", "http://127.0.0.1:7890"]
+            command += ["--proxy", os.environ["HTTPS_PROXY"]]
         print("Collect", source, "seconds", seconds, flush=True)
         try:
             rc = subprocess.run(command, env=env, timeout=seconds + 10).returncode
@@ -74,8 +72,20 @@ def acquire(mode, directory):
         data = json.loads(path.read_bytes())
         if len(data.get("items", [])) < 50:
             raise ValueError(f"incomplete {source} artifact")
-        files.append(str(path))
-        if source == "suning":
+        files.append(path)
+    if not files:
+        raise RuntimeError("no complete source artifacts")
+    return files, gap
+
+
+def process(files, gap):
+    """Only the CI consumer can merge verified source files into a candidate."""
+    marker = Path("data/work/inputs.json")
+    marker.unlink(missing_ok=True)
+    added, retired = 0, []
+    for path in files:
+        data = json.loads(Path(path).read_bytes())
+        if Path(path).stem == "suning":
             retired.extend(data.get("suning_quarantine", []))
         added += data.get("detail_results", {}).get("gap_verified", 0)
     if not files:
@@ -97,12 +107,4 @@ def acquire(mode, directory):
         if not any(improves(item, old.get(item["identity_key"])) for item in new):
             print("No accepted links or new facts. Keep current publication.")
             return
-    Path("data/work/inputs.json").write_text(json.dumps(files), encoding="utf-8")
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=["auto", "regular", "gaps"], required=True)
-    args = parser.parse_args()
-    Path("data/raw").mkdir(parents=True, exist_ok=True)
-    acquire(args.mode, Path(tempfile.mkdtemp(dir="data/raw")))
+    marker.write_text(json.dumps(list(map(str, files))), encoding="utf-8")
